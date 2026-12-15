@@ -168,6 +168,18 @@ enum ApprovalAction {
   dismiss
 }
 
+enum AlertStatus {
+  pending
+  approved
+  dismissed
+  taken_over
+}
+
+enum HumanTakeoverStatus {
+  active
+  ended
+}
+
 model Tenant {
   id        String   @id @default(uuid()) @db.Uuid
   name      String   @db.VarChar(200)
@@ -189,6 +201,8 @@ model Tenant {
   draftVersions DraftVersion[]
   outboundMessages OutboundMessage[]
   approvalRequests ApprovalRequest[]
+  alerts Alert[]
+  humanTakeovers HumanTakeover[]
 
   @@index([status, createdAt])
   @@map("Tenant")
@@ -243,6 +257,8 @@ model Membership {
   draftVersions DraftVersion[]
   requestedApprovalRequests ApprovalRequest[] @relation("ApprovalRequestedBy")
   decidedApprovalRequests ApprovalRequest[] @relation("ApprovalDecidedBy")
+  resolvedAlerts Alert[] @relation("AlertResolvedBy")
+  ownedHumanTakeovers HumanTakeover[] @relation("HumanTakeoverOwner")
 
   @@unique([tenantId, userId])
   @@unique([tenantId, id])
@@ -283,6 +299,7 @@ model Lead {
   tenant          Tenant          @relation(fields: [tenantId], references: [id], onDelete: Cascade)
   leadImportRows  LeadImportRow[] @relation("LeadImportRowLead")
   conversations   Conversation[]
+  alerts          Alert[]
 
   @@unique([tenantId, id])
   @@index([tenantId, status, lastActivityAt])
@@ -423,6 +440,8 @@ model Conversation {
   draftVersions DraftVersion[]
   outboundMessages OutboundMessage[]
   approvalRequests ApprovalRequest[]
+  alerts Alert[]
+  humanTakeovers HumanTakeover[]
 
   @@unique([tenantId, id])
   @@index([tenantId, status, updatedAt])
@@ -566,4 +585,60 @@ model ApprovalRequest {
   @@index([tenantId, conversationId, createdAt])
   @@index([tenantId, status, conversationId, createdAt])
   @@map("ApprovalRequest")
+}
+
+model Alert {
+  id                     String          @id @default(uuid()) @db.Uuid
+  tenantId               String          @db.Uuid
+  conversationId         String          @db.Uuid
+  leadId                 String?         @db.Uuid
+  status                 AlertStatus
+  intent                 IntentCategory
+  confidence             Decimal?        @db.Decimal(5, 4)
+  urgency                ConversationUrgency
+  reason                 String          @db.Text
+  preview                String?         @db.VarChar(500)
+  draft                  String?         @db.Text
+  receivedAt             DateTime        @db.Timestamptz
+  resolvedAt             DateTime?       @db.Timestamptz
+  resolvedByMembershipId String?         @db.Uuid
+  createdAt              DateTime        @default(now()) @db.Timestamptz
+  updatedAt              DateTime        @updatedAt @db.Timestamptz
+
+  tenant            Tenant       @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  conversation      Conversation @relation(fields: [tenantId, conversationId], references: [tenantId, id], onDelete: Restrict)
+  lead              Lead?        @relation(fields: [tenantId, leadId], references: [tenantId, id], onDelete: Restrict)
+  resolvedByMembership Membership? @relation("AlertResolvedBy", fields: [tenantId, resolvedByMembershipId], references: [tenantId, id], onDelete: Restrict)
+
+  @@unique([tenantId, id])
+  @@index([tenantId, status, urgency, receivedAt])
+  @@index([tenantId, status, intent, receivedAt])
+  @@index([tenantId, conversationId, status, receivedAt])
+  @@index([tenantId, leadId, receivedAt])
+  @@index([tenantId, createdAt])
+  @@map("Alert")
+}
+
+model HumanTakeover {
+  id                  String               @id @default(uuid()) @db.Uuid
+  tenantId            String               @db.Uuid
+  conversationId      String               @db.Uuid
+  ownerMembershipId   String?              @db.Uuid
+  status              HumanTakeoverStatus
+  startedAt           DateTime             @db.Timestamptz
+  endedAt             DateTime?            @db.Timestamptz
+  reason              String?              @db.Text
+  createdAt           DateTime             @default(now()) @db.Timestamptz
+  updatedAt           DateTime             @updatedAt @db.Timestamptz
+
+  tenant Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  conversation Conversation @relation(fields: [tenantId, conversationId], references: [tenantId, id], onDelete: Restrict)
+  ownerMembership Membership? @relation("HumanTakeoverOwner", fields: [tenantId, ownerMembershipId], references: [tenantId, id], onDelete: Restrict)
+
+  @@unique([tenantId, id])
+  @@index([tenantId, conversationId, status])
+  @@index([tenantId, status, startedAt])
+  @@index([tenantId, ownerMembershipId, status])
+  @@index([tenantId, conversationId, startedAt])
+  @@map("HumanTakeover")
 }
