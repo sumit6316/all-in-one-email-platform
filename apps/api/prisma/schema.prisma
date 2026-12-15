@@ -225,6 +225,44 @@ enum PipelineEventStatus {
   blocked
 }
 
+enum FollowUpStatus {
+  scheduled
+  queued
+  sending
+  sent
+  cancelled
+  failed
+  suppressed
+  retry_pending
+}
+
+enum AuditActorType {
+  user
+  system
+  provider
+  api
+  worker
+}
+
+enum AuditOutcome {
+  Sent
+  Held_for_approval
+  Blocked
+  Taken_Over
+  Dismissed
+  Updated
+  Failed
+  Cancelled
+}
+
+enum AuditSource {
+  mock
+  backend
+  user
+  provider
+  worker
+}
+
 model Tenant {
   id        String   @id @default(uuid()) @db.Uuid
   name      String   @db.VarChar(200)
@@ -253,6 +291,8 @@ model Tenant {
   knowledgeBaseEntries KnowledgeBaseEntry[]
   aiExecutions AiExecution[]
   pipelineEvents PipelineEvent[]
+  followUps FollowUp[]
+  auditLogs AuditLog[]
   suppressionChecks SuppressionCheck[]
 
   @@index([status, createdAt])
@@ -314,6 +354,7 @@ model Membership {
   updatedIntentRules IntentRule[] @relation("IntentRuleUpdatedBy")
   approvedKnowledgeEntries KnowledgeBaseEntry[] @relation("KnowledgeApprovedBy")
   updatedKnowledgeEntries KnowledgeBaseEntry[] @relation("KnowledgeUpdatedBy")
+  auditLogs AuditLog[] @relation("AuditLogActor")
 
   @@unique([tenantId, userId])
   @@unique([tenantId, id])
@@ -358,6 +399,8 @@ model Lead {
   suppressionEntries SuppressionEntry[]
   aiExecutions AiExecution[]
   pipelineEvents PipelineEvent[]
+  followUps FollowUp[]
+  auditLogs AuditLog[]
 
   @@unique([tenantId, id])
   @@index([tenantId, status, lastActivityAt])
@@ -431,6 +474,7 @@ model EmailAccount {
   webhookReceipts  ProviderWebhookReceipt[]
   conversations    Conversation[]
   outboundMessages OutboundMessage[]
+  followUps FollowUp[]
 
   @@unique([tenantId, id])
   @@unique([tenantId, provider, emailNormalized])
@@ -502,6 +546,8 @@ model Conversation {
   humanTakeovers HumanTakeover[]
   aiExecutions AiExecution[]
   pipelineEvents PipelineEvent[]
+  followUps FollowUp[]
+  auditLogs AuditLog[]
 
   @@unique([tenantId, id])
   @@index([tenantId, status, updatedAt])
@@ -563,6 +609,8 @@ model DraftVersion {
   createdByMembership Membership? @relation(fields: [tenantId, createdByMembershipId], references: [tenantId, id], onDelete: Restrict)
   outboundMessage OutboundMessage?
   approvalRequest ApprovalRequest?
+  followUps FollowUp[]
+  auditLogs AuditLog[]
 
   @@unique([tenantId, id])
   @@unique([tenantId, conversationId, versionNumber])
@@ -602,6 +650,8 @@ model OutboundMessage {
   emailAccount EmailAccount @relation(fields: [tenantId, emailAccountId], references: [tenantId, id], onDelete: Restrict)
   approvalRequest ApprovalRequest?
   suppressionChecks SuppressionCheck[]
+  followUps FollowUp[]
+  auditLogs AuditLog[]
 
   @@unique([tenantId, id])
   @@unique([tenantId, id, draftVersionId])
@@ -865,4 +915,81 @@ model PipelineEvent {
   @@index([tenantId, leadId, occurredAt])
   @@index([tenantId, occurredAt])
   @@map("PipelineEvent")
+}
+
+model FollowUp {
+  id                String           @id @default(uuid()) @db.Uuid
+  tenantId          String           @db.Uuid
+  /// FUTURE CONSTRAINT: The lead, conversation, email account, draft version, and optional outbound message must share tenantId and belong to the same logical workflow. Validate consistency transactionally or use tenant-qualified composite foreign keys.
+  conversationId    String           @db.Uuid
+  leadId            String           @db.Uuid
+  emailAccountId    String           @db.Uuid
+  outboundMessageId String?          @db.Uuid
+  draftVersionId    String           @db.Uuid
+  status            FollowUpStatus
+  scheduledFor      DateTime         @db.Timestamptz
+  cancellationReason String?         @db.VarChar(100)
+  cancelledAt       DateTime?        @db.Timestamptz
+  queuedAt          DateTime?        @db.Timestamptz
+  sentAt            DateTime?        @db.Timestamptz
+  idempotencyKey    String           @db.VarChar(255)
+  createdAt         DateTime         @default(now()) @db.Timestamptz
+  updatedAt         DateTime         @updatedAt @db.Timestamptz
+
+  tenant Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  conversation Conversation @relation(fields: [tenantId, conversationId], references: [tenantId, id], onDelete: Restrict)
+  lead Lead @relation(fields: [tenantId, leadId], references: [tenantId, id], onDelete: Restrict)
+  emailAccount EmailAccount @relation(fields: [tenantId, emailAccountId], references: [tenantId, id], onDelete: Restrict)
+  outboundMessage OutboundMessage? @relation(fields: [tenantId, outboundMessageId], references: [tenantId, id], onDelete: Restrict)
+  draftVersion DraftVersion @relation(fields: [tenantId, draftVersionId], references: [tenantId, id], onDelete: Restrict)
+
+  @@unique([tenantId, id])
+  @@unique([tenantId, idempotencyKey])
+  @@index([tenantId, status, scheduledFor])
+  @@index([tenantId, conversationId, status, scheduledFor])
+  @@index([tenantId, leadId, status, scheduledFor])
+  @@map("FollowUp")
+}
+
+model AuditLog {
+  id               String          @id @default(uuid()) @db.Uuid
+  tenantId         String          @db.Uuid
+  actorType        AuditActorType
+  /// FUTURE INVARIANT: When actorType = user, actorMembershipId must reference a valid Membership with the same tenantId. Non-user actor types must use actorExternalId for the appropriate provider, API, system, or worker identity; actorMembershipId should remain null.
+  actorMembershipId String?        @db.Uuid
+  actorExternalId  String?         @db.VarChar(255)
+  leadId           String?         @db.Uuid
+  conversationId   String?         @db.Uuid
+  outboundMessageId String?        @db.Uuid
+  draftVersionId   String?         @db.Uuid
+  event            String          @db.VarChar(150)
+  classification   String?         @db.VarChar(100)
+  confidence       Decimal?        @db.Decimal(5, 4)
+  ruleApplied      String?         @db.VarChar(150)
+  outcome          AuditOutcome
+  source           AuditSource
+  details          String?         @db.Text
+  beforeMetadata   Json?
+  afterMetadata    Json?
+  ipAddress        String?         @db.Inet
+  userAgent        String?         @db.Text
+  correlationId    String?         @db.Uuid
+  timestamp        DateTime        @db.Timestamptz
+
+  /// FUTURE TENANT-DELETION POLICY: Tenant deletion must use an approved archival/anonymization workflow and must preserve AuditLog records as required by retention and legal-hold rules. Do not change this Cascade relation until that policy is reviewed and implemented.
+  tenant Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  actorMembership Membership? @relation("AuditLogActor", fields: [tenantId, actorMembershipId], references: [tenantId, id], onDelete: Restrict)
+  lead Lead? @relation(fields: [tenantId, leadId], references: [tenantId, id], onDelete: Restrict)
+  conversation Conversation? @relation(fields: [tenantId, conversationId], references: [tenantId, id], onDelete: Restrict)
+  outboundMessage OutboundMessage? @relation(fields: [tenantId, outboundMessageId], references: [tenantId, id], onDelete: Restrict)
+  draftVersion DraftVersion? @relation(fields: [tenantId, draftVersionId], references: [tenantId, id], onDelete: Restrict)
+
+  /// FUTURE DATABASE CONSTRAINT: AuditLog rows must be append-only. Runtime roles should receive INSERT and SELECT privileges only; UPDATE and DELETE should be blocked by privileges and/or a database trigger. Metadata fields must remain allowlisted and sanitized.
+  @@unique([tenantId, id])
+  @@index([tenantId, timestamp])
+  @@index([tenantId, leadId, timestamp])
+  @@index([tenantId, conversationId, timestamp])
+  @@index([tenantId, outcome, timestamp])
+  @@index([tenantId, correlationId])
+  @@map("AuditLog")
 }
