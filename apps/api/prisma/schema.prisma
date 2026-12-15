@@ -180,6 +180,19 @@ enum HumanTakeoverStatus {
   ended
 }
 
+enum SuppressionType {
+  unsubscribe
+  bounce
+  complaint
+  manual
+  legal_hold
+}
+
+enum SuppressionCheckResult {
+  allowed
+  blocked
+}
+
 model Tenant {
   id        String   @id @default(uuid()) @db.Uuid
   name      String   @db.VarChar(200)
@@ -203,6 +216,8 @@ model Tenant {
   approvalRequests ApprovalRequest[]
   alerts Alert[]
   humanTakeovers HumanTakeover[]
+  suppressionEntries SuppressionEntry[]
+  suppressionChecks SuppressionCheck[]
 
   @@index([status, createdAt])
   @@map("Tenant")
@@ -259,6 +274,7 @@ model Membership {
   decidedApprovalRequests ApprovalRequest[] @relation("ApprovalDecidedBy")
   resolvedAlerts Alert[] @relation("AlertResolvedBy")
   ownedHumanTakeovers HumanTakeover[] @relation("HumanTakeoverOwner")
+  createdSuppressions SuppressionEntry[] @relation("SuppressionCreatedBy")
 
   @@unique([tenantId, userId])
   @@unique([tenantId, id])
@@ -300,6 +316,7 @@ model Lead {
   leadImportRows  LeadImportRow[] @relation("LeadImportRowLead")
   conversations   Conversation[]
   alerts          Alert[]
+  suppressionEntries SuppressionEntry[]
 
   @@unique([tenantId, id])
   @@index([tenantId, status, lastActivityAt])
@@ -540,6 +557,7 @@ model OutboundMessage {
   draftVersion DraftVersion @relation(fields: [tenantId, draftVersionId], references: [tenantId, id], onDelete: Restrict)
   emailAccount EmailAccount @relation(fields: [tenantId, emailAccountId], references: [tenantId, id], onDelete: Restrict)
   approvalRequest ApprovalRequest?
+  suppressionChecks SuppressionCheck[]
 
   @@unique([tenantId, id])
   @@unique([tenantId, id, draftVersionId])
@@ -641,4 +659,55 @@ model HumanTakeover {
   @@index([tenantId, ownerMembershipId, status])
   @@index([tenantId, conversationId, startedAt])
   @@map("HumanTakeover")
+}
+
+model SuppressionEntry {
+  id                   String           @id @default(uuid()) @db.Uuid
+  tenantId             String           @db.Uuid
+  leadId               String?          @db.Uuid
+  emailNormalized      String           @db.VarChar(320)
+  type                 SuppressionType
+  reason               String?          @db.Text
+  source               String?          @db.VarChar(100)
+  active               Boolean          @default(true)
+  createdByMembershipId String?         @db.Uuid
+  expiresAt            DateTime?        @db.Timestamptz
+  createdAt            DateTime         @default(now()) @db.Timestamptz
+  updatedAt            DateTime         @updatedAt @db.Timestamptz
+
+  tenant Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  lead Lead? @relation(fields: [tenantId, leadId], references: [tenantId, id], onDelete: Restrict)
+  createdByMembership Membership? @relation("SuppressionCreatedBy", fields: [tenantId, createdByMembershipId], references: [tenantId, id], onDelete: Restrict)
+  suppressionChecks SuppressionCheck[]
+
+  @@unique([tenantId, id])
+  @@index([tenantId, emailNormalized])
+  @@index([tenantId, active])
+  @@index([tenantId, emailNormalized, active])
+  @@index([tenantId, leadId, active])
+  @@index([tenantId, expiresAt])
+  @@index([tenantId, type, active])
+  @@map("SuppressionEntry")
+}
+
+model SuppressionCheck {
+  id                     String                 @id @default(uuid()) @db.Uuid
+  tenantId               String                 @db.Uuid
+  outboundMessageId      String                 @db.Uuid
+  emailNormalized        String                 @db.VarChar(320)
+  result                 SuppressionCheckResult
+  matchedSuppressionEntryId String?            @db.Uuid
+  checkedAt              DateTime               @default(now()) @db.Timestamptz
+
+  tenant Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  outboundMessage OutboundMessage @relation(fields: [tenantId, outboundMessageId], references: [tenantId, id], onDelete: Restrict)
+  matchedSuppressionEntry SuppressionEntry? @relation(fields: [tenantId, matchedSuppressionEntryId], references: [tenantId, id], onDelete: Restrict)
+
+  @@unique([tenantId, id])
+  @@index([tenantId, outboundMessageId, checkedAt])
+  @@index([tenantId, emailNormalized, checkedAt])
+  @@index([tenantId, result, checkedAt])
+  @@index([tenantId, matchedSuppressionEntryId, checkedAt])
+  @@index([tenantId, checkedAt])
+  @@map("SuppressionCheck")
 }
