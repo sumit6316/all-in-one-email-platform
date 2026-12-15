@@ -193,6 +193,38 @@ enum SuppressionCheckResult {
   blocked
 }
 
+enum IntentAutonomyMode {
+  human_approval
+  autopilot
+  human_escalation_required
+}
+
+enum KnowledgeBaseCategory {
+  company_intro
+  pricing_policy
+  booking_link
+  tone_guidelines
+  other
+}
+
+enum AiExecutionStatus {
+  queued
+  running
+  succeeded
+  failed
+  blocked
+  cancelled
+}
+
+enum PipelineEventStatus {
+  pending
+  running
+  success
+  warning
+  error
+  blocked
+}
+
 model Tenant {
   id        String   @id @default(uuid()) @db.Uuid
   name      String   @db.VarChar(200)
@@ -217,6 +249,10 @@ model Tenant {
   alerts Alert[]
   humanTakeovers HumanTakeover[]
   suppressionEntries SuppressionEntry[]
+  intentRules IntentRule[]
+  knowledgeBaseEntries KnowledgeBaseEntry[]
+  aiExecutions AiExecution[]
+  pipelineEvents PipelineEvent[]
   suppressionChecks SuppressionCheck[]
 
   @@index([status, createdAt])
@@ -275,6 +311,9 @@ model Membership {
   resolvedAlerts Alert[] @relation("AlertResolvedBy")
   ownedHumanTakeovers HumanTakeover[] @relation("HumanTakeoverOwner")
   createdSuppressions SuppressionEntry[] @relation("SuppressionCreatedBy")
+  updatedIntentRules IntentRule[] @relation("IntentRuleUpdatedBy")
+  approvedKnowledgeEntries KnowledgeBaseEntry[] @relation("KnowledgeApprovedBy")
+  updatedKnowledgeEntries KnowledgeBaseEntry[] @relation("KnowledgeUpdatedBy")
 
   @@unique([tenantId, userId])
   @@unique([tenantId, id])
@@ -317,6 +356,8 @@ model Lead {
   conversations   Conversation[]
   alerts          Alert[]
   suppressionEntries SuppressionEntry[]
+  aiExecutions AiExecution[]
+  pipelineEvents PipelineEvent[]
 
   @@unique([tenantId, id])
   @@index([tenantId, status, lastActivityAt])
@@ -459,6 +500,8 @@ model Conversation {
   approvalRequests ApprovalRequest[]
   alerts Alert[]
   humanTakeovers HumanTakeover[]
+  aiExecutions AiExecution[]
+  pipelineEvents PipelineEvent[]
 
   @@unique([tenantId, id])
   @@index([tenantId, status, updatedAt])
@@ -492,6 +535,7 @@ model EmailMessage {
   tenant       Tenant       @relation(fields: [tenantId], references: [id], onDelete: Cascade)
   conversation Conversation @relation(fields: [tenantId, conversationId], references: [tenantId, id], onDelete: Cascade)
   outboundMessages OutboundMessage[]
+  aiExecutions AiExecution[]
 
   @@unique([tenantId, id])
   @@index([tenantId, conversationId, createdAt])
@@ -710,4 +754,115 @@ model SuppressionCheck {
   @@index([tenantId, matchedSuppressionEntryId, checkedAt])
   @@index([tenantId, checkedAt])
   @@map("SuppressionCheck")
+}
+
+model IntentRule {
+  id                   String              @id @default(uuid()) @db.Uuid
+  tenantId             String              @db.Uuid
+  intent               IntentCategory
+  label                String              @db.VarChar(100)
+  description          String              @db.Text
+  /// FUTURE CONSTRAINT: For intent = angry_legal or unknown, mode must equal human_escalation_required and locked must equal true. Enforce this with a PostgreSQL CHECK constraint plus backend validation on every write and send boundary.
+  mode                 IntentAutonomyMode
+  locked               Boolean
+  reason               String?             @db.Text
+  version              Int                 @default(1)
+  updatedByMembershipId String?            @db.Uuid
+  createdAt            DateTime            @default(now()) @db.Timestamptz
+  updatedAt            DateTime            @updatedAt @db.Timestamptz
+
+  tenant Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  updatedByMembership Membership? @relation("IntentRuleUpdatedBy", fields: [tenantId, updatedByMembershipId], references: [tenantId, id], onDelete: Restrict)
+
+  @@unique([tenantId, id])
+  @@unique([tenantId, intent])
+  @@index([tenantId, locked, intent])
+  @@map("IntentRule")
+}
+
+model KnowledgeBaseEntry {
+  id                    String                 @id @default(uuid()) @db.Uuid
+  tenantId              String                 @db.Uuid
+  title                 String                 @db.VarChar(200)
+  category              KnowledgeBaseCategory
+  content               String                 @db.Text
+  /// FUTURE CONSTRAINT: When approved = false, approvedAt and approvedByMembershipId must be null. When approved = true, both fields must be non-null. Enforce this with a PostgreSQL CHECK constraint.
+  approved              Boolean
+  approvedByMembershipId String?               @db.Uuid
+  approvedAt            DateTime?              @db.Timestamptz
+  updatedByMembershipId String?               @db.Uuid
+  deletedAt             DateTime?              @db.Timestamptz
+  createdAt             DateTime               @default(now()) @db.Timestamptz
+  updatedAt             DateTime               @updatedAt @db.Timestamptz
+
+  tenant Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  approvedByMembership Membership? @relation("KnowledgeApprovedBy", fields: [tenantId, approvedByMembershipId], references: [tenantId, id], onDelete: Restrict)
+  updatedByMembership Membership? @relation("KnowledgeUpdatedBy", fields: [tenantId, updatedByMembershipId], references: [tenantId, id], onDelete: Restrict)
+
+  @@unique([tenantId, id])
+  @@index([tenantId, approved, category])
+  @@index([tenantId, category, updatedAt])
+  @@index([tenantId, deletedAt])
+  @@map("KnowledgeBaseEntry")
+}
+
+model AiExecution {
+  id             String             @id @default(uuid()) @db.Uuid
+  tenantId       String             @db.Uuid
+  conversationId String?            @db.Uuid
+  leadId         String?            @db.Uuid
+  emailMessageId String?            @db.Uuid
+  correlationId  String             @db.Uuid
+  model          String             @db.VarChar(100)
+  status         AiExecutionStatus
+  inputRef       String?            @db.VarChar(500)
+  outputRef      String?            @db.VarChar(500)
+  hash           String?            @db.Char(64)
+  startedAt      DateTime           @db.Timestamptz
+  completedAt    DateTime?          @db.Timestamptz
+  safeErrorCode  String?            @db.VarChar(100)
+  createdAt      DateTime           @default(now()) @db.Timestamptz
+
+  tenant Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  conversation Conversation? @relation(fields: [tenantId, conversationId], references: [tenantId, id], onDelete: Restrict)
+  lead Lead? @relation(fields: [tenantId, leadId], references: [tenantId, id], onDelete: Restrict)
+  emailMessage EmailMessage? @relation(fields: [tenantId, emailMessageId], references: [tenantId, id], onDelete: Restrict)
+  pipelineEvents PipelineEvent[]
+
+  @@unique([tenantId, id])
+  @@unique([tenantId, correlationId])
+  @@index([tenantId, conversationId, createdAt])
+  @@index([tenantId, leadId, createdAt])
+  @@index([tenantId, emailMessageId, createdAt])
+  @@index([tenantId, status, createdAt])
+  @@index([tenantId, startedAt])
+  @@map("AiExecution")
+}
+
+model PipelineEvent {
+  id             String              @id @default(uuid()) @db.Uuid
+  tenantId       String              @db.Uuid
+  aiExecutionId  String              @db.Uuid
+  /// FUTURE CONSTRAINT: Optional conversationId must match the aiExecution conversationId. Implement a composite foreign-key or transactional backend consistency validation.
+  conversationId String?             @db.Uuid
+  /// FUTURE CONSTRAINT: Optional leadId must match the aiExecution leadId. Implement a composite foreign-key or transactional backend consistency validation.
+  leadId         String?             @db.Uuid
+  step           String              @db.VarChar(100)
+  label          String              @db.VarChar(200)
+  status         PipelineEventStatus
+  safeMessage    String?             @db.Text
+  metadata       Json?
+  occurredAt     DateTime            @db.Timestamptz
+
+  tenant Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  aiExecution AiExecution @relation(fields: [tenantId, aiExecutionId], references: [tenantId, id], onDelete: Cascade)
+  conversation Conversation? @relation(fields: [tenantId, conversationId], references: [tenantId, id], onDelete: Restrict)
+  lead Lead? @relation(fields: [tenantId, leadId], references: [tenantId, id], onDelete: Restrict)
+
+  @@unique([tenantId, id])
+  @@index([tenantId, aiExecutionId, occurredAt])
+  @@index([tenantId, conversationId, occurredAt])
+  @@index([tenantId, leadId, occurredAt])
+  @@index([tenantId, occurredAt])
+  @@map("PipelineEvent")
 }
