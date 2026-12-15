@@ -86,6 +86,54 @@ enum ProviderWebhookProcessingStatus {
   dead_lettered
 }
 
+enum ConversationStatus {
+  open
+  closed
+  needs_review
+}
+
+enum ConversationReviewStatus {
+  needs_review
+  approved
+  dismissed
+  taken_over
+}
+
+enum IntentCategory {
+  interested
+  meeting_request
+  pricing_question
+  faq
+  objection
+  not_now
+  unsubscribe
+  bounce
+  wrong_person
+  neutral
+  angry_legal
+  unknown
+}
+
+enum ConversationUrgency {
+  low
+  normal
+  high
+  urgent
+}
+
+enum EmailMessageDirection {
+  inbound
+  outbound
+}
+
+enum EmailMessageStatus {
+  draft
+  received
+  sent
+  blocked
+  failed
+}
+
 model Tenant {
   id        String   @id @default(uuid()) @db.Uuid
   name      String   @db.VarChar(200)
@@ -102,6 +150,8 @@ model Tenant {
   leadImportRows LeadImportRow[]
   emailAccounts EmailAccount[]
   webhookReceipts ProviderWebhookReceipt[]
+  conversations Conversation[]
+  emailMessages EmailMessage[]
 
   @@index([status, createdAt])
   @@map("Tenant")
@@ -192,6 +242,7 @@ model Lead {
 
   tenant          Tenant          @relation(fields: [tenantId], references: [id], onDelete: Cascade)
   leadImportRows  LeadImportRow[] @relation("LeadImportRowLead")
+  conversations   Conversation[]
 
   @@unique([tenantId, id])
   @@index([tenantId, status, lastActivityAt])
@@ -263,6 +314,7 @@ model EmailAccount {
 
   tenant           Tenant                  @relation(fields: [tenantId], references: [id], onDelete: Cascade)
   webhookReceipts  ProviderWebhookReceipt[]
+  conversations    Conversation[]
 
   @@unique([tenantId, id])
   @@unique([tenantId, provider, emailNormalized])
@@ -301,4 +353,69 @@ model ProviderWebhookReceipt {
   @@index([tenantId, leaseUntil])
   @@index([tenantId, receivedAt])
   @@map("ProviderWebhookReceipt")
+}
+
+model Conversation {
+  id              String                    @id @default(uuid()) @db.Uuid
+  tenantId        String                    @db.Uuid
+  leadId          String?                   @db.Uuid
+  emailAccountId  String?                   @db.Uuid
+  subject         String                    @db.VarChar(998)
+  status          ConversationStatus
+  reviewStatus    ConversationReviewStatus
+  intent          IntentCategory
+  intentConfidence Decimal?                 @db.Decimal(5, 4)
+  urgency         ConversationUrgency
+  reason          String?                   @db.Text
+  summary         String?                   @db.Text
+  suggestedReply  String?                   @db.Text
+  humanTakeover   Boolean                   @default(false)
+  lastInboundAt   DateTime?                 @db.Timestamptz
+  closedAt        DateTime?                 @db.Timestamptz
+  createdAt       DateTime                  @default(now()) @db.Timestamptz
+  updatedAt       DateTime                  @updatedAt @db.Timestamptz
+
+  tenant       Tenant        @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  lead         Lead?         @relation(fields: [tenantId, leadId], references: [tenantId, id], onDelete: Restrict)
+  emailAccount EmailAccount? @relation(fields: [tenantId, emailAccountId], references: [tenantId, id], onDelete: Restrict)
+  emailMessages EmailMessage[]
+
+  @@unique([tenantId, id])
+  @@index([tenantId, status, updatedAt])
+  @@index([tenantId, reviewStatus, updatedAt])
+  @@index([tenantId, humanTakeover, updatedAt])
+  @@index([tenantId, leadId, updatedAt])
+  @@index([tenantId, intent, urgency, updatedAt])
+  @@map("Conversation")
+}
+
+model EmailMessage {
+  id                 String              @id @default(uuid()) @db.Uuid
+  tenantId           String              @db.Uuid
+  conversationId     String              @db.Uuid
+  direction          EmailMessageDirection
+  fromEmailNormalized String             @db.VarChar(320)
+  toEmailNormalized   String             @db.VarChar(320)
+  subject            String              @db.VarChar(998)
+  bodyText           String?             @db.Text
+  bodyHtmlRef        String?             @db.VarChar(500)
+  status             EmailMessageStatus
+  providerMessageId  String?             @db.VarChar(255)
+  providerThreadId   String?             @db.VarChar(255)
+  providerEventId    String?             @db.VarChar(255)
+  untrustedContent   Boolean             @default(true)
+  sentAt             DateTime?           @db.Timestamptz
+  receivedAt         DateTime?           @db.Timestamptz
+  createdAt          DateTime            @default(now()) @db.Timestamptz
+  updatedAt          DateTime            @updatedAt @db.Timestamptz
+
+  tenant       Tenant       @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  conversation Conversation @relation(fields: [tenantId, conversationId], references: [tenantId, id], onDelete: Cascade)
+
+  @@unique([tenantId, id])
+  @@index([tenantId, conversationId, createdAt])
+  @@index([tenantId, providerMessageId])
+  @@index([tenantId, providerEventId])
+  @@index([tenantId, direction, status, createdAt])
+  @@map("EmailMessage")
 }
