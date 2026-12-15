@@ -1,0 +1,120 @@
+generator client {
+  provider               = "prisma-client"
+  output                 = "../src/generated/prisma"
+  engineType             = "client"
+  moduleFormat           = "esm"
+  generatedFileExtension = "ts"
+  importFileExtension    = "ts"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+enum TenantStatus {
+  active
+  suspended
+  deleted
+}
+
+enum UserStatus {
+  active
+  disabled
+  deleted
+}
+
+enum MembershipStatus {
+  active
+  invited
+  disabled
+}
+
+enum SystemControlState {
+  running
+  paused
+  error
+}
+
+model Tenant {
+  id        String   @id @default(uuid()) @db.Uuid
+  name      String   @db.VarChar(200)
+  slug      String   @unique @db.VarChar(80)
+  status    TenantStatus
+  createdAt DateTime @default(now()) @db.Timestamptz
+  updatedAt DateTime @updatedAt @db.Timestamptz
+
+  roles         Role[]
+  memberships   Membership[]
+  systemControl SystemControl?
+
+  @@index([status, createdAt])
+  @@map("Tenant")
+}
+
+model User {
+  id              String     @id @default(uuid()) @db.Uuid
+  emailNormalized String     @unique @db.VarChar(320)
+  name            String     @db.VarChar(200)
+  status          UserStatus
+  createdAt       DateTime   @default(now()) @db.Timestamptz
+  updatedAt       DateTime   @updatedAt @db.Timestamptz
+
+  memberships Membership[]
+
+  @@map("User")
+}
+
+model Role {
+  id         String   @id @default(uuid()) @db.Uuid
+  tenantId   String?  @db.Uuid
+  name       String   @db.VarChar(100)
+  systemRole Boolean  @default(false)
+  permissions Json
+  createdAt  DateTime @default(now()) @db.Timestamptz
+  updatedAt  DateTime @updatedAt @db.Timestamptz
+
+  tenant      Tenant?      @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  memberships Membership[] @relation("MembershipRole")
+
+  @@unique([tenantId, id])
+  @@unique([tenantId, name])
+  @@index([tenantId])
+  @@map("Role")
+}
+
+model Membership {
+  id        String           @id @default(uuid()) @db.Uuid
+  tenantId  String           @db.Uuid
+  userId    String           @db.Uuid
+  roleId    String           @db.Uuid
+  status    MembershipStatus
+  createdAt DateTime         @default(now()) @db.Timestamptz
+  updatedAt DateTime         @updatedAt @db.Timestamptz
+
+  tenant  Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  user    User   @relation(fields: [userId], references: [id], onDelete: Restrict)
+  role    Role   @relation("MembershipRole", fields: [tenantId, roleId], references: [tenantId, id], onDelete: Restrict)
+
+  systemControls SystemControl[]
+
+  @@unique([tenantId, userId])
+  @@unique([tenantId, id])
+  @@index([tenantId, roleId])
+  @@index([tenantId, status])
+  @@map("Membership")
+}
+
+model SystemControl {
+  tenantId             String                @id @db.Uuid
+  state                SystemControlState
+  sendingPaused        Boolean               @default(false)
+  pauseReason          String?
+  updatedByMembershipId String?               @db.Uuid
+  createdAt            DateTime              @default(now()) @db.Timestamptz
+  updatedAt            DateTime              @updatedAt @db.Timestamptz
+
+  tenant            Tenant      @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  updatedByMembership Membership? @relation(fields: [tenantId, updatedByMembershipId], references: [tenantId, id], onDelete: Restrict)
+
+  @@map("SystemControl")
+}
