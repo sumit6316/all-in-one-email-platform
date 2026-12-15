@@ -134,6 +134,26 @@ enum EmailMessageStatus {
   failed
 }
 
+enum DraftSource {
+  ai
+  human_edit
+  template
+}
+
+enum OutboundMessageStatus {
+  draft
+  pending_approval
+  approved
+  blocked
+  sending
+  submission_unknown
+  retry_pending
+  provider_submitted
+  delivered
+  failed
+  cancelled
+}
+
 model Tenant {
   id        String   @id @default(uuid()) @db.Uuid
   name      String   @db.VarChar(200)
@@ -152,6 +172,8 @@ model Tenant {
   webhookReceipts ProviderWebhookReceipt[]
   conversations Conversation[]
   emailMessages EmailMessage[]
+  draftVersions DraftVersion[]
+  outboundMessages OutboundMessage[]
 
   @@index([status, createdAt])
   @@map("Tenant")
@@ -203,6 +225,7 @@ model Membership {
   role    Role   @relation("MembershipRole", fields: [tenantId, roleId], references: [tenantId, id], onDelete: Restrict)
 
   systemControls SystemControl[]
+  draftVersions DraftVersion[]
 
   @@unique([tenantId, userId])
   @@unique([tenantId, id])
@@ -315,6 +338,7 @@ model EmailAccount {
   tenant           Tenant                  @relation(fields: [tenantId], references: [id], onDelete: Cascade)
   webhookReceipts  ProviderWebhookReceipt[]
   conversations    Conversation[]
+  outboundMessages OutboundMessage[]
 
   @@unique([tenantId, id])
   @@unique([tenantId, provider, emailNormalized])
@@ -379,6 +403,8 @@ model Conversation {
   lead         Lead?         @relation(fields: [tenantId, leadId], references: [tenantId, id], onDelete: Restrict)
   emailAccount EmailAccount? @relation(fields: [tenantId, emailAccountId], references: [tenantId, id], onDelete: Restrict)
   emailMessages EmailMessage[]
+  draftVersions DraftVersion[]
+  outboundMessages OutboundMessage[]
 
   @@unique([tenantId, id])
   @@index([tenantId, status, updatedAt])
@@ -411,6 +437,7 @@ model EmailMessage {
 
   tenant       Tenant       @relation(fields: [tenantId], references: [id], onDelete: Cascade)
   conversation Conversation @relation(fields: [tenantId, conversationId], references: [tenantId, id], onDelete: Cascade)
+  outboundMessages OutboundMessage[]
 
   @@unique([tenantId, id])
   @@index([tenantId, conversationId, createdAt])
@@ -418,4 +445,72 @@ model EmailMessage {
   @@index([tenantId, providerEventId])
   @@index([tenantId, direction, status, createdAt])
   @@map("EmailMessage")
+}
+
+model DraftVersion {
+  id                    String      @id @default(uuid()) @db.Uuid
+  tenantId              String      @db.Uuid
+  conversationId        String      @db.Uuid
+  versionNumber         Int
+  bodyText              String      @db.Text
+  bodyHtmlRef           String?     @db.VarChar(500)
+  subject               String      @db.VarChar(998)
+  draftHash             String      @db.Char(64)
+  source                DraftSource
+  createdByMembershipId String?     @db.Uuid
+  createdAt             DateTime    @default(now()) @db.Timestamptz
+
+  tenant       Tenant       @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  conversation Conversation @relation(fields: [tenantId, conversationId], references: [tenantId, id], onDelete: Restrict)
+  createdByMembership Membership? @relation(fields: [tenantId, createdByMembershipId], references: [tenantId, id], onDelete: Restrict)
+  outboundMessage OutboundMessage?
+
+  @@unique([tenantId, id])
+  @@unique([tenantId, conversationId, versionNumber])
+  @@unique([tenantId, conversationId, draftHash])
+  @@index([tenantId, conversationId, createdAt])
+  @@map("DraftVersion")
+}
+
+model OutboundMessage {
+  id                       String                 @id @default(uuid()) @db.Uuid
+  tenantId                 String                 @db.Uuid
+  conversationId           String                 @db.Uuid
+  emailMessageId           String                 @db.Uuid
+  draftVersionId           String                 @db.Uuid
+  emailAccountId           String                 @db.Uuid
+  recipientEmailNormalized String                 @db.VarChar(320)
+  status                   OutboundMessageStatus
+  providerMessageId        String?                @db.VarChar(255)
+  providerSubmissionId     String?                @db.VarChar(255)
+  idempotencyKey           String                 @db.VarChar(255)
+  submittedAt              DateTime?              @db.Timestamptz
+  deliveredAt              DateTime?              @db.Timestamptz
+  lastProviderResponseCode String?                @db.VarChar(100)
+  submissionUnknownAt      DateTime?              @db.Timestamptz
+  retryPendingAt           DateTime?              @db.Timestamptz
+  nextRetryAt              DateTime?              @db.Timestamptz
+  retryCount               Int                    @default(0)
+  blockedReason            String?                @db.VarChar(100)
+  cancelledAt              DateTime?              @db.Timestamptz
+  createdAt                DateTime               @default(now()) @db.Timestamptz
+  updatedAt                DateTime               @updatedAt @db.Timestamptz
+
+  tenant       Tenant       @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  conversation Conversation @relation(fields: [tenantId, conversationId], references: [tenantId, id], onDelete: Restrict)
+  emailMessage EmailMessage @relation(fields: [tenantId, emailMessageId], references: [tenantId, id], onDelete: Restrict)
+  draftVersion DraftVersion @relation(fields: [tenantId, draftVersionId], references: [tenantId, id], onDelete: Restrict)
+  emailAccount EmailAccount @relation(fields: [tenantId, emailAccountId], references: [tenantId, id], onDelete: Restrict)
+
+  @@unique([tenantId, id])
+  @@unique([tenantId, draftVersionId])
+  @@unique([tenantId, idempotencyKey])
+  @@index([tenantId, status, createdAt])
+  @@index([tenantId, conversationId, status])
+  @@index([tenantId, emailAccountId, status])
+  @@index([tenantId, status, nextRetryAt])
+  @@index([tenantId, recipientEmailNormalized, status])
+  @@index([tenantId, providerMessageId])
+  @@index([tenantId, providerSubmissionId])
+  @@map("OutboundMessage")
 }
