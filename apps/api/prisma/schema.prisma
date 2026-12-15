@@ -263,6 +263,12 @@ enum AuditSource {
   worker
 }
 
+enum AutomationRuleStatus {
+  draft
+  active
+  disabled
+}
+
 model Tenant {
   id        String   @id @default(uuid()) @db.Uuid
   name      String   @db.VarChar(200)
@@ -294,6 +300,7 @@ model Tenant {
   followUps FollowUp[]
   auditLogs AuditLog[]
   suppressionChecks SuppressionCheck[]
+  automationRules AutomationRule[]
 
   @@index([status, createdAt])
   @@map("Tenant")
@@ -355,6 +362,8 @@ model Membership {
   approvedKnowledgeEntries KnowledgeBaseEntry[] @relation("KnowledgeApprovedBy")
   updatedKnowledgeEntries KnowledgeBaseEntry[] @relation("KnowledgeUpdatedBy")
   auditLogs AuditLog[] @relation("AuditLogActor")
+  createdAutomationRules AutomationRule[] @relation("AutomationRuleCreatedBy")
+  updatedAutomationRules AutomationRule[] @relation("AutomationRuleUpdatedBy")
 
   @@unique([tenantId, userId])
   @@unique([tenantId, id])
@@ -992,4 +1001,34 @@ model AuditLog {
   @@index([tenantId, outcome, timestamp])
   @@index([tenantId, correlationId])
   @@map("AuditLog")
+}
+
+model AutomationRule {
+  id                    String                @id @default(uuid()) @db.Uuid
+  tenantId              String                @db.Uuid
+  name                  String                @db.VarChar(200)
+  /// FUTURE WORKFLOW SAFETY: The triggerType must be restricted to backend-registered event types.
+  status                AutomationRuleStatus  @default(draft)
+  triggerType           String                @db.VarChar(100)
+  /// FUTURE WORKFLOW SAFETY: Conditions and actions must be validated against versioned backend schemas. Actions must come from an allowlisted backend action registry.
+  conditions            Json
+  actions               Json
+  version               Int                   @default(1)
+  createdByMembershipId String?               @db.Uuid
+  updatedByMembershipId String?               @db.Uuid
+  createdAt             DateTime              @default(now()) @db.Timestamptz
+  updatedAt             DateTime              @updatedAt @db.Timestamptz
+
+  /// FUTURE WORKFLOW SAFETY: Safe internal actions may execute automatically, but sensitive actions require explicit human approval. Automation may not directly send emails or bypass the outbound pipeline.
+  tenant Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  /// FUTURE WORKFLOW SAFETY: Global pause, human takeover, IntentRule escalation, approval, and suppression checks remain authoritative and must be revalidated for every execution.
+  createdByMembership Membership? @relation("AutomationRuleCreatedBy", fields: [tenantId, createdByMembershipId], references: [tenantId, id], onDelete: Restrict)
+  /// FUTURE WORKFLOW SAFETY: Event processing must be idempotent, and execution decisions plus important actions must be auditable.
+  updatedByMembership Membership? @relation("AutomationRuleUpdatedBy", fields: [tenantId, updatedByMembershipId], references: [tenantId, id], onDelete: Restrict)
+
+  @@unique([tenantId, id])
+  @@unique([tenantId, name])
+  @@index([tenantId, status, updatedAt])
+  @@index([tenantId, triggerType, status])
+  @@map("AutomationRule")
 }
