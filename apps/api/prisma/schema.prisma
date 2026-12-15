@@ -154,6 +154,20 @@ enum OutboundMessageStatus {
   cancelled
 }
 
+enum ApprovalRequestStatus {
+  pending
+  approved
+  rejected
+  cancelled
+  expired
+}
+
+enum ApprovalAction {
+  approve
+  edit
+  dismiss
+}
+
 model Tenant {
   id        String   @id @default(uuid()) @db.Uuid
   name      String   @db.VarChar(200)
@@ -174,6 +188,7 @@ model Tenant {
   emailMessages EmailMessage[]
   draftVersions DraftVersion[]
   outboundMessages OutboundMessage[]
+  approvalRequests ApprovalRequest[]
 
   @@index([status, createdAt])
   @@map("Tenant")
@@ -226,6 +241,8 @@ model Membership {
 
   systemControls SystemControl[]
   draftVersions DraftVersion[]
+  requestedApprovalRequests ApprovalRequest[] @relation("ApprovalRequestedBy")
+  decidedApprovalRequests ApprovalRequest[] @relation("ApprovalDecidedBy")
 
   @@unique([tenantId, userId])
   @@unique([tenantId, id])
@@ -405,6 +422,7 @@ model Conversation {
   emailMessages EmailMessage[]
   draftVersions DraftVersion[]
   outboundMessages OutboundMessage[]
+  approvalRequests ApprovalRequest[]
 
   @@unique([tenantId, id])
   @@index([tenantId, status, updatedAt])
@@ -464,6 +482,7 @@ model DraftVersion {
   conversation Conversation @relation(fields: [tenantId, conversationId], references: [tenantId, id], onDelete: Restrict)
   createdByMembership Membership? @relation(fields: [tenantId, createdByMembershipId], references: [tenantId, id], onDelete: Restrict)
   outboundMessage OutboundMessage?
+  approvalRequest ApprovalRequest?
 
   @@unique([tenantId, id])
   @@unique([tenantId, conversationId, versionNumber])
@@ -501,8 +520,10 @@ model OutboundMessage {
   emailMessage EmailMessage @relation(fields: [tenantId, emailMessageId], references: [tenantId, id], onDelete: Restrict)
   draftVersion DraftVersion @relation(fields: [tenantId, draftVersionId], references: [tenantId, id], onDelete: Restrict)
   emailAccount EmailAccount @relation(fields: [tenantId, emailAccountId], references: [tenantId, id], onDelete: Restrict)
+  approvalRequest ApprovalRequest?
 
   @@unique([tenantId, id])
+  @@unique([tenantId, id, draftVersionId])
   @@unique([tenantId, draftVersionId])
   @@unique([tenantId, idempotencyKey])
   @@index([tenantId, status, createdAt])
@@ -513,4 +534,36 @@ model OutboundMessage {
   @@index([tenantId, providerMessageId])
   @@index([tenantId, providerSubmissionId])
   @@map("OutboundMessage")
+}
+
+model ApprovalRequest {
+  id                     String                  @id @default(uuid()) @db.Uuid
+  tenantId               String                  @db.Uuid
+  conversationId         String                  @db.Uuid
+  outboundMessageId      String                  @db.Uuid
+  draftVersionId         String                  @db.Uuid
+  status                 ApprovalRequestStatus
+  action                 ApprovalAction?
+  approvedDraftHash      String?                 @db.Char(64)
+  requestedByMembershipId String?                @db.Uuid
+  decidedByMembershipId   String?                @db.Uuid
+  decidedAt              DateTime?               @db.Timestamptz
+  expiresAt              DateTime?               @db.Timestamptz
+  createdAt              DateTime                @default(now()) @db.Timestamptz
+  updatedAt              DateTime                @updatedAt @db.Timestamptz
+
+  tenant      Tenant       @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  conversation Conversation @relation(fields: [tenantId, conversationId], references: [tenantId, id], onDelete: Restrict)
+  outboundMessage OutboundMessage @relation(fields: [tenantId, outboundMessageId, draftVersionId], references: [tenantId, id, draftVersionId], onDelete: Restrict)
+  draftVersion DraftVersion @relation(fields: [tenantId, draftVersionId], references: [tenantId, id], onDelete: Restrict)
+  requestedByMembership Membership? @relation("ApprovalRequestedBy", fields: [tenantId, requestedByMembershipId], references: [tenantId, id], onDelete: Restrict)
+  decidedByMembership Membership? @relation("ApprovalDecidedBy", fields: [tenantId, decidedByMembershipId], references: [tenantId, id], onDelete: Restrict)
+
+  @@unique([tenantId, id])
+  @@unique([tenantId, outboundMessageId, draftVersionId])
+  @@unique([tenantId, draftVersionId])
+  @@index([tenantId, status, createdAt])
+  @@index([tenantId, conversationId, createdAt])
+  @@index([tenantId, status, conversationId, createdAt])
+  @@map("ApprovalRequest")
 }
