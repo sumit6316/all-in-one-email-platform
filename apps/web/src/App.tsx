@@ -6,14 +6,20 @@ import { TooltipProvider } from "@/components/ui/tooltip"
 import { getNavItem } from "@/config/navigation"
 import { useHashRoute } from "@/hooks/use-hash-route"
 import { useDashboard } from "@/hooks/use-dashboard"
-import { ModulePlaceholderPage } from "@/pages/module-placeholder-page"
+import { PipelineTraceDrawer } from "@/components/pipeline/pipeline-trace-drawer"
+import { AgentConfigPage } from "@/pages/agent-config-page"
+import { AnalyticsPage } from "@/pages/analytics-page"
+import { ConversationsPage } from "@/pages/conversations-page"
+import { LeadsPage } from "@/pages/leads-page"
 import { OverviewPage } from "@/pages/overview-page"
+import { SettingsPage } from "@/pages/settings-page"
 import { DashboardProvider } from "@/providers/dashboard-provider"
 
 function AppShell() {
   const { section, navigate } = useHashRoute()
   const { pendingAlertCount } = useDashboard()
   const [mobileNavOpen, setMobileNavOpen] = useState(false)
+  const [pipelineOpen, setPipelineOpen] = useState(false)
   const reduceMotion = useReducedMotion()
   const mainRef = useRef<HTMLElement>(null)
   const currentSection = getNavItem(section)
@@ -61,6 +67,7 @@ function AppShell() {
           section={section}
           onNavigate={navigate}
           onOpenMenu={() => setMobileNavOpen(true)}
+          onOpenPipelineTrace={() => setPipelineOpen(true)}
         />
 
         <main
@@ -77,12 +84,24 @@ function AppShell() {
           >
             {section === "overview" ? (
               <OverviewPage onNavigate={navigate} />
+            ) : section === "conversations" || section === "alerts" ? (
+              <ConversationsPage initialFilter={section === "alerts" ? "needs_review" : "all"} />
+            ) : section === "leads" ? (
+              <LeadsPage />
+            ) : section === "agent" ? (
+              <AgentConfigPage />
+            ) : section === "analytics" ? (
+              <AnalyticsPage />
+            ) : section === "settings" ? (
+              <SettingsPage />
             ) : (
-              <ModulePlaceholderPage section={section} onNavigate={navigate} />
+              <OverviewPage onNavigate={navigate} />
             )}
           </motion.div>
         </main>
       </div>
+
+      <PipelineTraceDrawer open={pipelineOpen} onOpenChange={setPipelineOpen} />
     </div>
   )
 }
