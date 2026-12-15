@@ -35,6 +35,57 @@ enum SystemControlState {
   error
 }
 
+enum LeadStatus {
+  new
+  contacted
+  replied
+  interested
+  unsubscribed
+  bounced
+}
+
+enum LeadImportSourceType {
+  csv
+  json
+  api
+}
+
+enum LeadImportStatus {
+  processing
+  completed
+  failed
+}
+
+enum LeadImportRowStatus {
+  imported
+  skipped
+  invalid
+}
+
+enum EmailProvider {
+  gmail
+  outlook
+  smtp
+  other
+}
+
+enum EmailAccountStatus {
+  connected
+  disconnected
+  error
+  disabled
+}
+
+enum ProviderWebhookProcessingStatus {
+  received
+  processing
+  accepted
+  rejected
+  retry_pending
+  failed
+  dead_lettered
+}
+
 model Tenant {
   id        String   @id @default(uuid()) @db.Uuid
   name      String   @db.VarChar(200)
@@ -46,6 +97,11 @@ model Tenant {
   roles         Role[]
   memberships   Membership[]
   systemControl SystemControl?
+  leads         Lead[]
+  leadImports   LeadImport[]
+  leadImportRows LeadImportRow[]
+  emailAccounts EmailAccount[]
+  webhookReceipts ProviderWebhookReceipt[]
 
   @@index([status, createdAt])
   @@map("Tenant")
@@ -60,6 +116,7 @@ model User {
   updatedAt       DateTime   @updatedAt @db.Timestamptz
 
   memberships Membership[]
+  leadImports LeadImport[]
 
   @@map("User")
 }
@@ -117,4 +174,131 @@ model SystemControl {
   updatedByMembership Membership? @relation(fields: [tenantId, updatedByMembershipId], references: [tenantId, id], onDelete: Restrict)
 
   @@map("SystemControl")
+}
+
+model Lead {
+  id              String     @id @default(uuid()) @db.Uuid
+  tenantId        String     @db.Uuid
+  name            String     @db.VarChar(200)
+  emailNormalized String     @db.VarChar(320)
+  company         String     @db.VarChar(200)
+  role            String?    @db.VarChar(150)
+  status          LeadStatus
+  source          String?    @db.VarChar(100)
+  lastActivityAt  DateTime   @db.Timestamptz
+  deletedAt       DateTime?  @db.Timestamptz
+  createdAt       DateTime   @default(now()) @db.Timestamptz
+  updatedAt       DateTime   @updatedAt @db.Timestamptz
+
+  tenant          Tenant          @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  leadImportRows  LeadImportRow[] @relation("LeadImportRowLead")
+
+  @@unique([tenantId, id])
+  @@index([tenantId, status, lastActivityAt])
+  @@index([tenantId, company])
+  @@index([tenantId, deletedAt])
+  @@map("Lead")
+}
+
+model LeadImport {
+  id           String              @id @default(uuid()) @db.Uuid
+  tenantId     String              @db.Uuid
+  importedByUserId String?         @db.Uuid
+  sourceName   String?             @db.VarChar(255)
+  sourceType   LeadImportSourceType
+  status       LeadImportStatus
+  totalRows    Int
+  importedRows Int                 @default(0)
+  skippedRows  Int                 @default(0)
+  invalidRows  Int                 @default(0)
+  createdAt    DateTime            @default(now()) @db.Timestamptz
+  updatedAt    DateTime            @updatedAt @db.Timestamptz
+  completedAt  DateTime?           @db.Timestamptz
+
+  tenant     Tenant          @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  importer   User?           @relation(fields: [importedByUserId], references: [id], onDelete: Restrict)
+  rows       LeadImportRow[]
+
+  @@unique([tenantId, id])
+  @@index([tenantId, createdAt])
+  @@index([tenantId, status])
+  @@map("LeadImport")
+}
+
+model LeadImportRow {
+  id             String                @id @default(uuid()) @db.Uuid
+  tenantId       String                @db.Uuid
+  leadImportId   String                @db.Uuid
+  rowNumber      Int
+  rawEmail       String?               @db.VarChar(320)
+  normalizedEmail String?               @db.VarChar(320)
+  status         LeadImportRowStatus
+  reason         String?               @db.VarChar(500)
+  leadId         String?               @db.Uuid
+  createdAt      DateTime              @default(now()) @db.Timestamptz
+
+  tenant     Tenant     @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  leadImport LeadImport @relation(fields: [tenantId, leadImportId], references: [tenantId, id], onDelete: Cascade)
+  lead       Lead?      @relation("LeadImportRowLead", fields: [tenantId, leadId], references: [tenantId, id], onDelete: Restrict)
+
+  @@unique([leadImportId, rowNumber])
+  @@index([tenantId, leadImportId])
+  @@index([tenantId, normalizedEmail])
+  @@map("LeadImportRow")
+}
+
+model EmailAccount {
+  id               String             @id @default(uuid()) @db.Uuid
+  tenantId         String             @db.Uuid
+  provider         EmailProvider
+  emailNormalized  String             @db.VarChar(320)
+  displayName      String?            @db.VarChar(200)
+  externalAccountId String?           @db.VarChar(255)
+  secretRef        String?            @db.VarChar(500)
+  status           EmailAccountStatus
+  syncCursor       String?            @db.Text
+  lastSyncedAt     DateTime?          @db.Timestamptz
+  createdAt        DateTime           @default(now()) @db.Timestamptz
+  updatedAt        DateTime           @updatedAt @db.Timestamptz
+
+  tenant           Tenant                  @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  webhookReceipts  ProviderWebhookReceipt[]
+
+  @@unique([tenantId, id])
+  @@unique([tenantId, provider, emailNormalized])
+  @@index([tenantId, status])
+  @@index([tenantId, provider, externalAccountId])
+  @@map("EmailAccount")
+}
+
+model ProviderWebhookReceipt {
+  id                 String                        @id @default(uuid()) @db.Uuid
+  tenantId           String                        @db.Uuid
+  emailAccountId     String?                       @db.Uuid
+  provider           String                        @db.VarChar(50)
+  providerEventId    String                        @db.VarChar(255)
+  signatureValid     Boolean?
+  receivedAt         DateTime                      @db.Timestamptz
+  firstAttemptAt     DateTime?                     @db.Timestamptz
+  nextRetryAt        DateTime?                     @db.Timestamptz
+  leaseOwner         String?                       @db.VarChar(100)
+  leaseUntil         DateTime?                     @db.Timestamptz
+  attemptCount       Int                           @default(0)
+  maxAttempts        Int
+  processingStatus   ProviderWebhookProcessingStatus
+  processedAt        DateTime?                     @db.Timestamptz
+  lastErrorCode      String?                       @db.VarChar(100)
+  lastErrorAt        DateTime?                     @db.Timestamptz
+  payloadHash        String                        @db.Char(64)
+  payloadRef         String?                       @db.VarChar(500)
+
+  tenant       Tenant        @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  emailAccount EmailAccount? @relation(fields: [tenantId, emailAccountId], references: [tenantId, id], onDelete: Restrict)
+
+  @@unique([tenantId, id])
+  @@unique([tenantId, provider, providerEventId])
+  @@index([tenantId, processingStatus, nextRetryAt])
+  @@index([tenantId, leaseUntil])
+  @@index([tenantId, receivedAt])
+  @@map("ProviderWebhookReceipt")
 }
