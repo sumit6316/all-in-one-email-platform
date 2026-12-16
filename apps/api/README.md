@@ -39,10 +39,24 @@ The default server listens on `http://127.0.0.1:5000`. The existing Vite fronten
 | `PORT` | `5000` | HTTP port, from 1 to 65535. |
 | `CORS_ORIGINS` | `http://localhost:5173` | Comma-separated HTTP(S) origins allowed by CORS. |
 | `LOG_LEVEL` | `info` | Pino log level: `fatal`, `error`, `warn`, `info`, `debug`, `trace`, or `silent`. |
+| `JWT_ACCESS_SECRET` | None | Required signing secret for access tokens; use at least 32 characters of cryptographically random data. |
+| `JWT_ACCESS_EXPIRES_IN` | `15m` | Access-token lifetime, expressed as a positive duration such as `15m` or `1h`. |
+| `JWT_ISSUER` | `all-in-one-email-api` | JWT issuer claim expected during verification. |
+| `JWT_AUDIENCE` | `all-in-one-email-web` | JWT audience claim expected during verification. |
+| `REFRESH_TOKEN_EXPIRES_IN` | `30d` | Refresh-session lifetime. |
+| `AUTH_COOKIE_NAME` | `aio_refresh` | Name of the HttpOnly refresh-token cookie. |
+| `AUTH_CSRF_COOKIE_NAME` | `aio_csrf` | Name of the readable CSRF cookie paired with the `X-CSRF-Token` header. |
+| `AUTH_COOKIE_DOMAIN` | None | Optional cookie domain; omit for host-only cookies. |
+| `AUTH_COOKIE_PATH` | `/api/auth` | Path for the HttpOnly refresh cookie. |
+| `AUTH_COOKIE_SECURE` | `false` | Set to `true` for HTTPS; required in production and with `SameSite=None`. |
+| `AUTH_COOKIE_SAME_SITE` | `lax` | Cookie policy: `lax`, `strict`, or `none`. |
+| `BCRYPT_ROUNDS` | `12` | bcrypt work factor, from 10 to 15. |
 | `DATABASE_URL` | None | Neon pooled PostgreSQL connection URL used by the runtime through `@prisma/adapter-neon`. Required. |
 | `DIRECT_URL` | None | Neon direct (non-pooled) PostgreSQL connection URL used only by Prisma CLI and migrations. Required. |
 
 Configuration is loaded from `apps/api/.env` and validated with Zod before the app starts. Invalid values stop startup with a message identifying the invalid setting. Set `HOST=0.0.0.0` only when the server must accept connections beyond the local machine.
+
+Generate `JWT_ACCESS_SECRET` locally with a cryptographically secure random generator. Do not reuse database credentials or commit secrets.
 
 ## Scripts
 
@@ -98,9 +112,24 @@ Do not run migration commands until the exact migration has been explained and e
 - `src/server.ts` binds the HTTP server and handles `SIGINT`/`SIGTERM` graceful shutdown.
 - `src/middleware/request-logger.ts` uses Pino HTTP logging with request IDs and avoids logging authorization or cookie headers.
 - `src/middleware/error-handler.ts` returns JSON errors compatible with frontend error extraction (`message` and `error`).
-- `src/routes/health.routes.ts` implements the one real endpoint in this foundation phase.
+- `src/routes/health.routes.ts` implements the liveness and database readiness endpoints.
+- `src/routes/auth.routes.ts` exposes the authentication and tenant-selection endpoints; persistence is isolated behind `src/auth/auth.repository.ts`.
 
-There are no domain database models or placeholder business routes. Prisma and Neon connectivity are configured in this phase; Redis/BullMQ, LangGraph.js, Gemini, and product API endpoints remain outside it.
+There are no product-domain database models or placeholder business routes. Prisma and Neon connectivity are configured, and the auth schema includes user password hashes and refresh sessions. Redis/BullMQ, LangGraph.js, Gemini, and product API endpoints remain outside this phase.
+
+## Authentication and authorization
+
+The full endpoint behavior, request/response shapes, cookie/CSRF requirements, role mapping, default-deny policy, and security notes are documented in [docs/AUTHENTICATION_AND_AUTHORIZATION.md](../../docs/AUTHENTICATION_AND_AUTHORIZATION.md).
+
+Authentication endpoints are mounted under `/api/auth`:
+
+- `POST /register`, `POST /login`, `POST /refresh`, and `POST /logout`
+- `GET /me` and `GET /tenants` (Bearer access token required)
+- `POST /tenant/select` (Bearer access token and an active tenant membership required)
+
+Registration and login require an allowed `Origin`. Refresh and logout additionally require the CSRF cookie and matching `X-CSRF-Token` header. Refresh tokens are only returned in HttpOnly cookies; do not copy them into application storage or logs.
+
+The auth schema has not been applied to a database. This repository currently has no Prisma migration history, so a migration baseline must be agreed before deploying these schema changes. Do not run `prisma migrate` or `db push` against a database until the migration has been reviewed and explicitly approved.
 
 ## Health endpoint
 

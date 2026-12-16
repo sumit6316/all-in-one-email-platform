@@ -26,9 +26,25 @@ export const errorHandler: ErrorRequestHandler = (error: unknown, request, respo
     status < 500 && typeof candidate.message === "string"
       ? candidate.message
       : "Internal server error";
+  const errorLabel =
+    status === 401
+      ? "Unauthorized"
+      : status === 403
+        ? "Forbidden"
+        : status === 404
+          ? "Not Found"
+          : status === 409
+            ? "Conflict"
+            : status === 429
+              ? "Too Many Requests"
+              : status === 503
+                ? "Service Unavailable"
+                : status >= 500
+                  ? "Internal Server Error"
+                  : "Bad Request";
 
   response.status(status).json({
-    error: status >= 500 ? "Internal Server Error" : "Bad Request",
+    error: errorLabel,
     message,
   });
 };

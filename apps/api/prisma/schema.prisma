@@ -279,6 +279,7 @@ model Tenant {
 
   roles         Role[]
   memberships   Membership[]
+  refreshSessions RefreshSession[] @relation("RefreshSessionActiveTenant")
   systemControl SystemControl?
   leads         Lead[]
   leadImports   LeadImport[]
@@ -310,12 +311,14 @@ model User {
   id              String     @id @default(uuid()) @db.Uuid
   emailNormalized String     @unique @db.VarChar(320)
   name            String     @db.VarChar(200)
+  passwordHash    String?    @db.VarChar(60)
   status          UserStatus
   createdAt       DateTime   @default(now()) @db.Timestamptz
   updatedAt       DateTime   @updatedAt @db.Timestamptz
 
   memberships Membership[]
   leadImports LeadImport[]
+  refreshSessions RefreshSession[]
 
   @@map("User")
 }
@@ -370,6 +373,29 @@ model Membership {
   @@index([tenantId, roleId])
   @@index([tenantId, status])
   @@map("Membership")
+}
+
+model RefreshSession {
+  id                 String          @id @default(uuid()) @db.Uuid
+  userId             String          @db.Uuid
+  tokenHash          String          @unique @db.Char(64)
+  csrfTokenHash      String          @db.Char(64)
+  familyId           String          @db.Uuid
+  activeTenantId     String?         @db.Uuid
+  createdAt          DateTime        @default(now()) @db.Timestamptz
+  expiresAt          DateTime        @db.Timestamptz
+  revokedAt          DateTime?       @db.Timestamptz
+  replacedBySessionId String?        @unique @db.Uuid
+
+  user        User           @relation(fields: [userId], references: [id], onDelete: Cascade)
+  activeTenant Tenant?       @relation("RefreshSessionActiveTenant", fields: [activeTenantId], references: [id], onDelete: SetNull)
+  replacedBy  RefreshSession? @relation("RefreshSessionRotation", fields: [replacedBySessionId], references: [id], onDelete: SetNull)
+  replaces    RefreshSession? @relation("RefreshSessionRotation")
+
+  @@index([userId, revokedAt, expiresAt])
+  @@index([familyId, revokedAt])
+  @@index([activeTenantId])
+  @@map("RefreshSession")
 }
 
 model SystemControl {

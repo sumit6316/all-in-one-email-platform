@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { randomBytes } from "node:crypto";
 import { once } from "node:events";
 import { after, before, test } from "node:test";
 import type { Server } from "node:http";
@@ -6,6 +7,7 @@ import type { Server } from "node:http";
 process.env.NODE_ENV = "test";
 process.env.DATABASE_URL ??= "postgresql://test:test@localhost/test";
 process.env.DIRECT_URL ??= "postgresql://test:test@localhost/test";
+process.env.JWT_ACCESS_SECRET ??= randomBytes(32).toString("base64url");
 
 let createApp: typeof import("../src/app.ts").createApp;
 
