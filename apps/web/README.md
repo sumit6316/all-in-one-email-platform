@@ -1,5 +1,11 @@
 # React + TypeScript + Vite
 
+## Backend authentication
+
+Set `VITE_API_URL` to the backend origin to enable authenticated backend mode. When it is unset, the existing mock mode remains active. The frontend keeps access tokens in memory and uses the backend's HttpOnly refresh cookie; do not add access or refresh tokens to browser storage or Vite environment variables.
+
+The backend's default readable CSRF cookie name is `aio_csrf`. If `AUTH_CSRF_COOKIE_NAME` is overridden on the API, set the same public cookie name in `VITE_AUTH_CSRF_COOKIE_NAME`. This is a cookie name, not a credential. The browser must be able to read this CSRF cookie, and the API's allowed CORS origins and cookie domain/SameSite/Secure settings must match the frontend deployment.
+
 This template provides a minimal setup to get React working in Vite with HMR and some ESLint rules.
 
 Currently, two official plugins are available:

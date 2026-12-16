@@ -20,6 +20,7 @@ import { Textarea } from "@/components/ui/textarea"
 import { useDashboard } from "@/hooks/use-dashboard"
 import { formatRelative, formatTime } from "@/lib/format"
 import { cn } from "@/lib/utils"
+import { API_MODE } from "@/services/api"
 import type { Conversation } from "@/types/relay"
 
 type FilterId = "all" | "needs_review" | "urgent" | "taken_over"
@@ -79,7 +80,7 @@ function matchesFilter(conversation: Conversation, filter: FilterId) {
 }
 
 export function ConversationsPage({ initialFilter = "all" }: ConversationsPageProps) {
-  const { conversations, isRefreshing, refresh, submitConversationAction, resolvingAlertId, loadState, errorMessage, retry } = useDashboard()
+  const { conversations, relayAlerts, isRefreshing, refresh, submitConversationAction, resolvingAlertId, loadState, errorMessage, retry } = useDashboard()
   const [filter, setFilter] = useState<FilterId>(initialFilter)
   const [selectedId, setSelectedId] = useState<string | null>(null)
   const [draft, setDraft] = useState("")
@@ -108,21 +109,34 @@ export function ConversationsPage({ initialFilter = "all" }: ConversationsPagePr
     }
   }, [selected])
 
-  const isBusy = resolvingAlertId === (selected ? `alert-${selected.id}` : null)
+  const selectedAlert = selected ? relayAlerts.find((alert) => alert.conversationId === selected.id) : undefined
+  const actionAlertId = selectedAlert?.id ?? (API_MODE === "mock" && selected ? `alert-${selected.id}` : null)
+  const isBusy = resolvingAlertId === actionAlertId
   const draftChanged = selected ? draft.trim() !== selected.suggestedReply.trim() : false
-  const canSend = Boolean(selected && draft.trim() && !isBusy && !selected.humanTakeover && selected.reviewStatus === "needs_review")
+  const canReviewDraft = Boolean(
+    selected && actionAlertId && API_MODE === "mock" && draft.trim() && !isBusy &&
+    !selected.humanTakeover && selected.reviewStatus === "needs_review",
+  )
 
   const runAction = async (action: "approve" | "edit" | "dismiss" | "takeover") => {
     if (!selected) return
     setActionError(null)
     setActionNotice(null)
 
+    if (!actionAlertId) {
+      setActionError("No actionable alert is available for this conversation.")
+      return
+    }
+    if (API_MODE === "backend" && (action === "approve" || action === "edit")) {
+      setActionError("Approval and editing are unavailable until this alert is linked to an immutable draft and approval record.")
+      return
+    }
     if ((action === "approve" || action === "edit") && selected.humanTakeover) {
-      setActionError("This conversation is in human takeover. AI/manual send actions are disabled until handled outside AI automation.")
+      setActionError("This conversation is in human takeover. Draft approval is disabled until handled outside AI automation.")
       return
     }
     if (action === "edit" && !draftChanged) {
-      setActionError("Edit the suggested reply before using Edit & Send.")
+      setActionError("Edit the suggested reply before saving the edited draft.")
       return
     }
     if ((action === "approve" || action === "edit") && !draft.trim()) {
@@ -131,7 +145,7 @@ export function ConversationsPage({ initialFilter = "all" }: ConversationsPagePr
     }
 
     try {
-      const result = await submitConversationAction(`alert-${selected.id}`, {
+      const result = await submitConversationAction(actionAlertId, {
         action,
         finalReply: action === "dismiss" || action === "takeover" ? undefined : draft,
       })
@@ -141,7 +155,7 @@ export function ConversationsPage({ initialFilter = "all" }: ConversationsPagePr
             ? "Human takeover saved (mock mode). AI replies are disabled for this thread."
             : action === "dismiss"
               ? "Alert dismissed (mock mode)."
-              : "Reply marked as sent in mock mode. No real email was delivered.",
+                : "Draft approval recorded (mock mode). No email was sent.",
         )
       } else {
         setActionNotice("Action completed.")
@@ -353,20 +367,24 @@ export function ConversationsPage({ initialFilter = "all" }: ConversationsPagePr
                     <div>
                       <div className="flex items-center justify-between gap-2">
                         <p className="text-meta font-medium text-ink-muted">Suggested reply</p>
-                        <span className="rounded-[4px] bg-muted px-1.5 py-0.5 text-label font-medium text-ink-soft">Editable</span>
+                        <span className="rounded-[4px] bg-muted px-1.5 py-0.5 text-label font-medium text-ink-soft">
+                          {API_MODE === "backend" ? "Read only" : "Editable"}
+                        </span>
                       </div>
                       <label htmlFor="reply-draft" className="sr-only">Suggested reply</label>
                       <Textarea
                         id="reply-draft"
                         value={draft}
                         onChange={(e) => setDraft(e.target.value)}
-                        disabled={isBusy}
+                        disabled={isBusy || API_MODE === "backend"}
                         className="mt-2 min-h-[220px] border-line bg-paper text-body leading-[1.65]"
                       />
                       <p className="mt-2 text-meta text-ink-muted">
-                        {selected.humanTakeover
+                        {API_MODE === "backend"
+                          ? "Approval is unavailable until an immutable draft and approval record are linked to this alert."
+                          : selected.humanTakeover
                           ? "AI replies are disabled because a human has taken over this thread."
-                          : "Review the draft before sending. Mock mode does not deliver real emails."}
+                          : "Approval records the reviewed draft only; it does not send an email."}
                       </p>
                     </div>
 
@@ -374,19 +392,19 @@ export function ConversationsPage({ initialFilter = "all" }: ConversationsPagePr
                     {actionNotice ? <p className="rounded-md border border-sage/20 bg-sage-soft/50 px-3 py-2 text-caption text-sage-strong">{actionNotice}</p> : null}
 
                     <div className="flex flex-wrap gap-2">
-                      <Button onClick={() => void runAction("approve")} disabled={!canSend} className="h-9 gap-1.5 bg-ink text-caption text-primary-foreground hover:bg-ink/90">
-                        {isBusy ? <Loader2 className="size-4 animate-spin" aria-hidden="true" /> : <Send className="size-4" aria-hidden="true" />}
-                        Approve &amp; Send
+                      <Button onClick={() => void runAction("approve")} disabled={!canReviewDraft} className="h-9 gap-1.5 bg-ink text-caption text-primary-foreground hover:bg-ink/90">
+                        {isBusy ? <Loader2 className="size-4 animate-spin" aria-hidden="true" /> : <CheckCircle2 className="size-4" aria-hidden="true" />}
+                        Approve draft
                       </Button>
-                      <Button variant="outline" onClick={() => void runAction("edit")} disabled={!canSend || !draftChanged} className="h-9 gap-1.5 border-line bg-card text-caption">
+                      <Button variant="outline" onClick={() => void runAction("edit")} disabled={!canReviewDraft || !draftChanged} className="h-9 gap-1.5 border-line bg-card text-caption">
                         <Edit3 className="size-4" aria-hidden="true" />
-                        Edit &amp; Send
+                        Save edited draft
                       </Button>
-                      <Button variant="outline" onClick={() => void runAction("takeover")} disabled={isBusy || selected.humanTakeover} className="h-9 gap-1.5 border-line bg-card text-caption">
+                      <Button variant="outline" onClick={() => void runAction("takeover")} disabled={isBusy || !actionAlertId || selected.humanTakeover} className="h-9 gap-1.5 border-line bg-card text-caption">
                         <PauseCircle className="size-4" aria-hidden="true" />
                         Take Over
                       </Button>
-                      <Button variant="ghost" onClick={() => void runAction("dismiss")} disabled={isBusy || selected.reviewStatus !== "needs_review"} className="h-9 gap-1.5 text-caption text-ink-soft">
+                      <Button variant="ghost" onClick={() => void runAction("dismiss")} disabled={isBusy || !actionAlertId || selected.reviewStatus !== "needs_review"} className="h-9 gap-1.5 text-caption text-ink-soft">
                         <XCircle className="size-4" aria-hidden="true" />
                         Dismiss
                       </Button>

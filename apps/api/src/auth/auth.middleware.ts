@@ -1,14 +1,19 @@
 import type { RequestHandler } from "express";
 import { HttpError } from "../errors/http-error.ts";
-import { AuthService } from "./auth.service.ts";
+import type { AuthService } from "./auth.service.ts";
 import { verifyAccessToken } from "./token-service.ts";
+
+export type Authenticator = Pick<
+  AuthService,
+  "authenticateSession" | "activeMembership"
+>;
 
 export interface AuthenticateOptions {
   validateTenantContext?: boolean;
 }
 
 export function authenticate(
-  authService: AuthService,
+  authService: Authenticator,
   options: AuthenticateOptions = {},
 ): RequestHandler {
   return async (request, _response, next) => {
@@ -36,7 +41,7 @@ export function authenticate(
   };
 }
 
-export function resolveTenantContext(authService: AuthService): RequestHandler {
+export function resolveTenantContext(authService: Authenticator): RequestHandler {
   return async (request, _response, next) => {
     const auth = request.authContext;
     if (!auth) {

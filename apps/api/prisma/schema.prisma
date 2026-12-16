@@ -76,6 +76,12 @@ enum EmailAccountStatus {
   disabled
 }
 
+enum GoogleAccountType {
+  consumer
+  workspace
+  unknown
+}
+
 enum ProviderWebhookProcessingStatus {
   received
   processing
@@ -207,6 +213,22 @@ enum KnowledgeBaseCategory {
   other
 }
 
+enum KnowledgeSourceType {
+  manual
+  faq
+  pdf
+  docx
+  txt
+  website
+}
+
+enum KnowledgeApprovalStatus {
+  draft
+  pending
+  approved
+  rejected
+}
+
 enum AiExecutionStatus {
   queued
   running
@@ -228,12 +250,15 @@ enum PipelineEventStatus {
 enum FollowUpStatus {
   scheduled
   queued
+  processing
+  awaiting_approval
   sending
   sent
   cancelled
   failed
   suppressed
   retry_pending
+  submission_unknown
 }
 
 enum AuditActorType {
@@ -269,11 +294,31 @@ enum AutomationRuleStatus {
   disabled
 }
 
+enum AutomationTriggerType {
+  inbound_message_received
+  ai_intelligence_completed
+}
+
+enum AutomationEventOutboxStatus {
+  pending
+  processing
+  completed
+  failed
+}
+
+enum AutomationRuleExecutionStatus {
+  succeeded
+  skipped
+  blocked
+  failed
+}
+
 model Tenant {
   id        String   @id @default(uuid()) @db.Uuid
   name      String   @db.VarChar(200)
   slug      String   @unique @db.VarChar(80)
   status    TenantStatus
+  defaultTimeZone String @default("UTC") @db.VarChar(100)
   createdAt DateTime @default(now()) @db.Timestamptz
   updatedAt DateTime @updatedAt @db.Timestamptz
 
@@ -285,6 +330,7 @@ model Tenant {
   leadImports   LeadImport[]
   leadImportRows LeadImportRow[]
   emailAccounts EmailAccount[]
+  oauthStates OAuthState[]
   webhookReceipts ProviderWebhookReceipt[]
   conversations Conversation[]
   emailMessages EmailMessage[]
@@ -296,12 +342,17 @@ model Tenant {
   suppressionEntries SuppressionEntry[]
   intentRules IntentRule[]
   knowledgeBaseEntries KnowledgeBaseEntry[]
+  knowledgeBaseRevisions KnowledgeBaseRevision[]
+  knowledgeBaseChunks KnowledgeBaseChunk[]
   aiExecutions AiExecution[]
   pipelineEvents PipelineEvent[]
+  followUpSequences FollowUpSequence[]
   followUps FollowUp[]
   auditLogs AuditLog[]
   suppressionChecks SuppressionCheck[]
   automationRules AutomationRule[]
+  automationEventOutboxes AutomationEventOutbox[]
+  automationRuleExecutions AutomationRuleExecution[]
 
   @@index([status, createdAt])
   @@map("Tenant")
@@ -360,13 +411,17 @@ model Membership {
   decidedApprovalRequests ApprovalRequest[] @relation("ApprovalDecidedBy")
   resolvedAlerts Alert[] @relation("AlertResolvedBy")
   ownedHumanTakeovers HumanTakeover[] @relation("HumanTakeoverOwner")
+  assignedConversations Conversation[] @relation("ConversationAssignee")
   createdSuppressions SuppressionEntry[] @relation("SuppressionCreatedBy")
   updatedIntentRules IntentRule[] @relation("IntentRuleUpdatedBy")
   approvedKnowledgeEntries KnowledgeBaseEntry[] @relation("KnowledgeApprovedBy")
   updatedKnowledgeEntries KnowledgeBaseEntry[] @relation("KnowledgeUpdatedBy")
+  approvedKnowledgeRevisions KnowledgeBaseRevision[] @relation("KnowledgeRevisionApprovedBy")
+  createdKnowledgeRevisions KnowledgeBaseRevision[] @relation("KnowledgeRevisionCreatedBy")
   auditLogs AuditLog[] @relation("AuditLogActor")
   createdAutomationRules AutomationRule[] @relation("AutomationRuleCreatedBy")
   updatedAutomationRules AutomationRule[] @relation("AutomationRuleUpdatedBy")
+  createdFollowUpSequences FollowUpSequence[]
 
   @@unique([tenantId, userId])
   @@unique([tenantId, id])
@@ -391,6 +446,7 @@ model RefreshSession {
   activeTenant Tenant?       @relation("RefreshSessionActiveTenant", fields: [activeTenantId], references: [id], onDelete: SetNull)
   replacedBy  RefreshSession? @relation("RefreshSessionRotation", fields: [replacedBySessionId], references: [id], onDelete: SetNull)
   replaces    RefreshSession? @relation("RefreshSessionRotation")
+  oauthStates OAuthState[]
 
   @@index([userId, revokedAt, expiresAt])
   @@index([familyId, revokedAt])
@@ -499,6 +555,12 @@ model EmailAccount {
   displayName      String?            @db.VarChar(200)
   externalAccountId String?           @db.VarChar(255)
   secretRef        String?            @db.VarChar(500)
+  googleAccountType GoogleAccountType @default(unknown)
+  oauthCredentialsCiphertext String?  @db.Text
+  oauthCredentialKeyVersion String?   @db.VarChar(64)
+  oauthTokenExpiresAt DateTime?       @db.Timestamptz
+  oauthRefreshLeaseId String?         @db.Uuid
+  oauthRefreshLeaseUntil DateTime?    @db.Timestamptz
   status           EmailAccountStatus
   syncCursor       String?            @db.Text
   lastSyncedAt     DateTime?          @db.Timestamptz
@@ -508,6 +570,7 @@ model EmailAccount {
   tenant           Tenant                  @relation(fields: [tenantId], references: [id], onDelete: Cascade)
   webhookReceipts  ProviderWebhookReceipt[]
   conversations    Conversation[]
+  emailMessages    EmailMessage[]
   outboundMessages OutboundMessage[]
   followUps FollowUp[]
 
@@ -516,6 +579,26 @@ model EmailAccount {
   @@index([tenantId, status])
   @@index([tenantId, provider, externalAccountId])
   @@map("EmailAccount")
+}
+
+model OAuthState {
+  id                     String          @id @default(uuid()) @db.Uuid
+  stateHash              String          @unique @db.Char(64)
+  tenantId               String          @db.Uuid
+  sessionId              String          @db.Uuid
+  nonceHash              String          @db.Char(64)
+  codeVerifierCiphertext String          @db.Text
+  encryptionKeyVersion  String          @db.VarChar(64)
+  createdAt              DateTime        @default(now()) @db.Timestamptz
+  expiresAt              DateTime        @db.Timestamptz
+  consumedAt             DateTime?       @db.Timestamptz
+
+  tenant  Tenant        @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  session RefreshSession @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+
+  @@index([tenantId, expiresAt])
+  @@index([sessionId, expiresAt])
+  @@map("OAuthState")
 }
 
 model ProviderWebhookReceipt {
@@ -555,6 +638,8 @@ model Conversation {
   tenantId        String                    @db.Uuid
   leadId          String?                   @db.Uuid
   emailAccountId  String?                   @db.Uuid
+  assignedMembershipId String?              @db.Uuid
+  providerThreadId String?                  @db.VarChar(255)
   subject         String                    @db.VarChar(998)
   status          ConversationStatus
   reviewStatus    ConversationReviewStatus
@@ -573,6 +658,7 @@ model Conversation {
   tenant       Tenant        @relation(fields: [tenantId], references: [id], onDelete: Cascade)
   lead         Lead?         @relation(fields: [tenantId, leadId], references: [tenantId, id], onDelete: Restrict)
   emailAccount EmailAccount? @relation(fields: [tenantId, emailAccountId], references: [tenantId, id], onDelete: Restrict)
+  assignedMembership Membership? @relation("ConversationAssignee", fields: [tenantId, assignedMembershipId], references: [tenantId, id], onDelete: Restrict)
   emailMessages EmailMessage[]
   draftVersions DraftVersion[]
   outboundMessages OutboundMessage[]
@@ -585,6 +671,8 @@ model Conversation {
   auditLogs AuditLog[]
 
   @@unique([tenantId, id])
+  @@unique([tenantId, emailAccountId, providerThreadId])
+  @@index([tenantId, assignedMembershipId, updatedAt])
   @@index([tenantId, status, updatedAt])
   @@index([tenantId, reviewStatus, updatedAt])
   @@index([tenantId, humanTakeover, updatedAt])
@@ -597,6 +685,7 @@ model EmailMessage {
   id                 String              @id @default(uuid()) @db.Uuid
   tenantId           String              @db.Uuid
   conversationId     String              @db.Uuid
+  emailAccountId     String?             @db.Uuid
   direction          EmailMessageDirection
   fromEmailNormalized String             @db.VarChar(320)
   toEmailNormalized   String             @db.VarChar(320)
@@ -615,10 +704,13 @@ model EmailMessage {
 
   tenant       Tenant       @relation(fields: [tenantId], references: [id], onDelete: Cascade)
   conversation Conversation @relation(fields: [tenantId, conversationId], references: [tenantId, id], onDelete: Cascade)
+  emailAccount EmailAccount? @relation(fields: [tenantId, emailAccountId], references: [tenantId, id], onDelete: Restrict)
   outboundMessages OutboundMessage[]
   aiExecutions AiExecution[]
+  sourceDraftVersions DraftVersion[] @relation("DraftSourceMessage")
 
   @@unique([tenantId, id])
+  @@unique([tenantId, emailAccountId, providerMessageId], map: "EmailMessage_account_providerMessageId_key")
   @@index([tenantId, conversationId, createdAt])
   @@index([tenantId, providerMessageId])
   @@index([tenantId, providerEventId])
@@ -630,6 +722,7 @@ model DraftVersion {
   id                    String      @id @default(uuid()) @db.Uuid
   tenantId              String      @db.Uuid
   conversationId        String      @db.Uuid
+  sourceMessageId       String?     @db.Uuid
   versionNumber         Int
   bodyText              String      @db.Text
   bodyHtmlRef           String?     @db.VarChar(500)
@@ -641,6 +734,7 @@ model DraftVersion {
 
   tenant       Tenant       @relation(fields: [tenantId], references: [id], onDelete: Cascade)
   conversation Conversation @relation(fields: [tenantId, conversationId], references: [tenantId, id], onDelete: Restrict)
+  sourceMessage EmailMessage? @relation("DraftSourceMessage", fields: [tenantId, sourceMessageId], references: [tenantId, id], onDelete: Restrict)
   createdByMembership Membership? @relation(fields: [tenantId, createdByMembershipId], references: [tenantId, id], onDelete: Restrict)
   outboundMessage OutboundMessage?
   approvalRequest ApprovalRequest?
@@ -649,8 +743,9 @@ model DraftVersion {
 
   @@unique([tenantId, id])
   @@unique([tenantId, conversationId, versionNumber])
-  @@unique([tenantId, conversationId, draftHash])
+  @@unique([tenantId, conversationId, sourceMessageId, draftHash])
   @@index([tenantId, conversationId, createdAt])
+  @@index([tenantId, sourceMessageId, createdAt])
   @@map("DraftVersion")
 }
 
@@ -685,7 +780,8 @@ model OutboundMessage {
   emailAccount EmailAccount @relation(fields: [tenantId, emailAccountId], references: [tenantId, id], onDelete: Restrict)
   approvalRequest ApprovalRequest?
   suppressionChecks SuppressionCheck[]
-  followUps FollowUp[]
+  followUps FollowUp[] @relation("FollowUpOutbound")
+  triggeredFollowUps FollowUp[] @relation("FollowUpTrigger")
   auditLogs AuditLog[]
 
   @@unique([tenantId, id])
@@ -871,6 +967,7 @@ model KnowledgeBaseEntry {
   title                 String                 @db.VarChar(200)
   category              KnowledgeBaseCategory
   content               String                 @db.Text
+  currentVersion        Int                    @default(1)
   /// FUTURE CONSTRAINT: When approved = false, approvedAt and approvedByMembershipId must be null. When approved = true, both fields must be non-null. Enforce this with a PostgreSQL CHECK constraint.
   approved              Boolean
   approvedByMembershipId String?               @db.Uuid
@@ -883,12 +980,62 @@ model KnowledgeBaseEntry {
   tenant Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
   approvedByMembership Membership? @relation("KnowledgeApprovedBy", fields: [tenantId, approvedByMembershipId], references: [tenantId, id], onDelete: Restrict)
   updatedByMembership Membership? @relation("KnowledgeUpdatedBy", fields: [tenantId, updatedByMembershipId], references: [tenantId, id], onDelete: Restrict)
+  revisions KnowledgeBaseRevision[]
 
   @@unique([tenantId, id])
   @@index([tenantId, approved, category])
   @@index([tenantId, category, updatedAt])
   @@index([tenantId, deletedAt])
   @@map("KnowledgeBaseEntry")
+}
+
+model KnowledgeBaseRevision {
+  id                    String                   @id @default(uuid()) @db.Uuid
+  tenantId              String                   @db.Uuid
+  entryId               String                   @db.Uuid
+  version               Int
+  title                 String                   @db.VarChar(200)
+  category              KnowledgeBaseCategory
+  content               String                   @db.Text
+  sourceType            KnowledgeSourceType
+  sourceUrl             String?                  @db.VarChar(2048)
+  sourceChecksum        String?                  @db.Char(64)
+  embeddingModel        String?                  @db.VarChar(200)
+  approvalStatus        KnowledgeApprovalStatus @default(draft)
+  approvedByMembershipId String?                 @db.Uuid
+  approvedAt            DateTime?                @db.Timestamptz
+  createdByMembershipId String?                  @db.Uuid
+  createdAt             DateTime                 @default(now()) @db.Timestamptz
+
+  tenant Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  entry KnowledgeBaseEntry @relation(fields: [tenantId, entryId], references: [tenantId, id], onDelete: Cascade)
+  approvedByMembership Membership? @relation("KnowledgeRevisionApprovedBy", fields: [tenantId, approvedByMembershipId], references: [tenantId, id], onDelete: Restrict)
+  createdByMembership Membership? @relation("KnowledgeRevisionCreatedBy", fields: [tenantId, createdByMembershipId], references: [tenantId, id], onDelete: Restrict)
+  chunks KnowledgeBaseChunk[]
+
+  @@unique([tenantId, id])
+  @@unique([tenantId, entryId, version])
+  @@index([tenantId, entryId, approvalStatus, version])
+  @@map("KnowledgeBaseRevision")
+}
+
+model KnowledgeBaseChunk {
+  id            String   @id @default(uuid()) @db.Uuid
+  tenantId      String   @db.Uuid
+  revisionId    String   @db.Uuid
+  ordinal       Int
+  content       String   @db.Text
+  sourceLocator String?  @db.VarChar(255)
+  embedding     Unsupported("vector(1536)")?
+  createdAt     DateTime @default(now()) @db.Timestamptz
+
+  tenant   Tenant              @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  revision KnowledgeBaseRevision @relation(fields: [tenantId, revisionId], references: [tenantId, id], onDelete: Cascade)
+
+  @@unique([tenantId, id])
+  @@unique([tenantId, revisionId, ordinal])
+  @@index([tenantId, revisionId])
+  @@map("KnowledgeBaseChunk")
 }
 
 model AiExecution {
@@ -952,6 +1099,31 @@ model PipelineEvent {
   @@map("PipelineEvent")
 }
 
+model FollowUpSequence {
+  id              String   @id @default(uuid()) @db.Uuid
+  tenantId        String   @db.Uuid
+  createdByMembershipId String @db.Uuid
+  name            String   @db.VarChar(200)
+  description     String?  @db.Text
+  active          Boolean  @default(false)
+  version         Int      @default(1)
+  maxFollowUps    Int
+  steps           Json
+  conditions      Json?
+  businessHours   Json?
+  timeZoneOverride String? @db.VarChar(100)
+  createdAt       DateTime @default(now()) @db.Timestamptz
+  updatedAt       DateTime @updatedAt @db.Timestamptz
+
+  tenant    Tenant     @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  createdBy Membership @relation(fields: [tenantId, createdByMembershipId], references: [tenantId, id], onDelete: Restrict)
+  followUps FollowUp[]
+
+  @@unique([tenantId, id])
+  @@index([tenantId, active, updatedAt])
+  @@map("FollowUpSequence")
+}
+
 model FollowUp {
   id                String           @id @default(uuid()) @db.Uuid
   tenantId          String           @db.Uuid
@@ -960,9 +1132,17 @@ model FollowUp {
   leadId            String           @db.Uuid
   emailAccountId    String           @db.Uuid
   outboundMessageId String?          @db.Uuid
-  draftVersionId    String           @db.Uuid
+  sourceOutboundMessageId String?     @db.Uuid
+  sequenceId        String?          @db.Uuid
+  sequenceVersion   Int?
+  sequenceStep      Int?
+  draftVersionId    String?          @db.Uuid
   status            FollowUpStatus
   scheduledFor      DateTime         @db.Timestamptz
+  attemptCount      Int              @default(0)
+  leaseOwner        String?          @db.VarChar(100)
+  leaseUntil        DateTime?        @db.Timestamptz
+  lastErrorCode     String?          @db.VarChar(100)
   cancellationReason String?         @db.VarChar(100)
   cancelledAt       DateTime?        @db.Timestamptz
   queuedAt          DateTime?        @db.Timestamptz
@@ -975,12 +1155,15 @@ model FollowUp {
   conversation Conversation @relation(fields: [tenantId, conversationId], references: [tenantId, id], onDelete: Restrict)
   lead Lead @relation(fields: [tenantId, leadId], references: [tenantId, id], onDelete: Restrict)
   emailAccount EmailAccount @relation(fields: [tenantId, emailAccountId], references: [tenantId, id], onDelete: Restrict)
-  outboundMessage OutboundMessage? @relation(fields: [tenantId, outboundMessageId], references: [tenantId, id], onDelete: Restrict)
-  draftVersion DraftVersion @relation(fields: [tenantId, draftVersionId], references: [tenantId, id], onDelete: Restrict)
+  outboundMessage OutboundMessage? @relation("FollowUpOutbound", fields: [tenantId, outboundMessageId], references: [tenantId, id], onDelete: Restrict)
+  sourceOutboundMessage OutboundMessage? @relation("FollowUpTrigger", fields: [tenantId, sourceOutboundMessageId], references: [tenantId, id], onDelete: Restrict)
+  sequence FollowUpSequence? @relation(fields: [tenantId, sequenceId], references: [tenantId, id], onDelete: Restrict)
+  draftVersion DraftVersion? @relation(fields: [tenantId, draftVersionId], references: [tenantId, id], onDelete: Restrict)
 
   @@unique([tenantId, id])
   @@unique([tenantId, idempotencyKey])
-  @@index([tenantId, status, scheduledFor])
+  @@unique([tenantId, sourceOutboundMessageId, sequenceId, sequenceStep])
+  @@index([tenantId, status, scheduledFor, leaseUntil])
   @@index([tenantId, conversationId, status, scheduledFor])
   @@index([tenantId, leadId, status, scheduledFor])
   @@map("FollowUp")
@@ -1051,10 +1234,65 @@ model AutomationRule {
   createdByMembership Membership? @relation("AutomationRuleCreatedBy", fields: [tenantId, createdByMembershipId], references: [tenantId, id], onDelete: Restrict)
   /// FUTURE WORKFLOW SAFETY: Event processing must be idempotent, and execution decisions plus important actions must be auditable.
   updatedByMembership Membership? @relation("AutomationRuleUpdatedBy", fields: [tenantId, updatedByMembershipId], references: [tenantId, id], onDelete: Restrict)
+  executions AutomationRuleExecution[]
 
   @@unique([tenantId, id])
   @@unique([tenantId, name])
   @@index([tenantId, status, updatedAt])
   @@index([tenantId, triggerType, status])
   @@map("AutomationRule")
+}
+
+model AutomationEventOutbox {
+  id            String                     @id @default(uuid()) @db.Uuid
+  tenantId      String                     @db.Uuid
+  triggerType   AutomationTriggerType
+  sourceEventId String                     @db.Uuid
+  payload       Json
+  status        AutomationEventOutboxStatus @default(pending)
+  attempts      Int                        @default(0)
+  availableAt   DateTime                   @default(now()) @db.Timestamptz
+  lockedAt      DateTime?                  @db.Timestamptz
+  lockedBy      String?                    @db.VarChar(100)
+  completedAt   DateTime?                  @db.Timestamptz
+  safeErrorCode String?                    @db.VarChar(100)
+  createdAt     DateTime                   @default(now()) @db.Timestamptz
+  updatedAt     DateTime                   @updatedAt @db.Timestamptz
+
+  tenant      Tenant                     @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  executions  AutomationRuleExecution[]
+
+  @@unique([tenantId, id])
+  @@unique([tenantId, triggerType, sourceEventId])
+  @@index([status, availableAt, createdAt])
+  @@index([status, lockedAt, attempts])
+  @@index([tenantId, status, availableAt])
+  @@map("AutomationEventOutbox")
+}
+
+model AutomationRuleExecution {
+  id                String                        @id @default(uuid()) @db.Uuid
+  tenantId          String                        @db.Uuid
+  automationRuleId  String                        @db.Uuid
+  outboxEventId     String                        @db.Uuid
+  ruleVersion       Int
+  status            AutomationRuleExecutionStatus
+  attempts          Int                           @default(0)
+  safeErrorCode     String?                       @db.VarChar(100)
+  resultMetadata    Json?
+  startedAt         DateTime?                     @db.Timestamptz
+  completedAt       DateTime?                     @db.Timestamptz
+  createdAt         DateTime                      @default(now()) @db.Timestamptz
+  updatedAt         DateTime                      @updatedAt @db.Timestamptz
+
+  tenant         Tenant                @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  automationRule AutomationRule       @relation(fields: [tenantId, automationRuleId], references: [tenantId, id], onDelete: Restrict)
+  outboxEvent    AutomationEventOutbox @relation(fields: [tenantId, outboxEventId], references: [tenantId, id], onDelete: Restrict)
+
+  @@unique([tenantId, id])
+  @@unique([tenantId, automationRuleId, outboxEventId])
+  @@index([tenantId, status, createdAt])
+  @@index([tenantId, automationRuleId, createdAt])
+  @@index([tenantId, outboxEventId, status])
+  @@map("AutomationRuleExecution")
 }

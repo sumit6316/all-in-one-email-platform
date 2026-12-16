@@ -9,9 +9,12 @@ import {
   API_MODE,
   connectPipelineEvents,
   disconnectPipelineEvents,
+  getAgentStatus,
   getAgentRules,
+  getAlerts,
   getAuditLogs,
   getConversations,
+  getMetrics,
   getLeads,
   getPipelineConnectionStatus,
   importLeads as importLeadsApi,
@@ -31,8 +34,9 @@ import type {
   DashboardMetric,
   DashboardSnapshot,
   PriorityAlert as DashboardPriorityAlert,
+  ActivityEvent,
 } from "@/types/dashboard"
-import type { AgentRules, AuditLogEntry, Conversation, Lead, LeadImportRow, PipelineTraceEvent, SimulateInboundPayload } from "@/types/relay"
+import type { AgentRules, AnalyticsMetricsResponse, AuditLogEntry, Conversation, Lead, LeadImportRow, PipelineTraceEvent, PriorityAlert as RelayPriorityAlert, SimulateInboundPayload } from "@/types/relay"
 import type { PipelineConnectionStatus, SubmitAlertActionInput } from "@/services/api"
 
 interface DashboardProviderProps {
@@ -85,6 +89,40 @@ function toDashboardAlert(conversation: Conversation): DashboardPriorityAlert {
   }
 }
 
+function toDashboardAlertFromRelay(alert: RelayPriorityAlert): DashboardPriorityAlert {
+  const kind: DashboardPriorityAlert["kind"] =
+    alert.intent === "interested"
+      ? "interested"
+      : alert.intent === "meeting_request"
+        ? "meeting"
+        : alert.intent === "unsubscribe"
+          ? "opt-out"
+          : "approval"
+  const status: DashboardPriorityAlert["status"] =
+    alert.status === "taken_over"
+      ? "taken-over"
+      : alert.status === "needs_review"
+        ? "pending"
+        : alert.status
+  return {
+    id: alert.id,
+    person: {
+      name: alert.leadName,
+      initials: initialsFromName(alert.leadName),
+      role: "Lead",
+      company: alert.company,
+    },
+    email: alert.leadEmail,
+    kind,
+    subject: alert.subject,
+    preview: alert.preview,
+    message: alert.preview,
+    draftReply: alert.suggestedReply,
+    receivedAt: alert.receivedAt,
+    status,
+  }
+}
+
 function updatePendingMetric(
   metrics: DashboardMetric[],
   pendingCount: number,
@@ -116,11 +154,66 @@ function mergeSnapshot(
   }
 }
 
+function metricsWithBackendValues(
+  metrics: DashboardMetric[],
+  source: AnalyticsMetricsResponse["metrics"],
+): DashboardMetric[] {
+  const unavailableTrend = {
+    direction: "flat" as const,
+    value: "—",
+    label: "No comparison data",
+  }
+  return metrics.map((metric) => {
+    if (metric.id === "emails-sent") {
+      return {
+        ...metric,
+        label: "Outbound submitted",
+        value: source.outboundMessagesSubmitted,
+        trend: unavailableTrend,
+        sparkline: [],
+      }
+    }
+    if (metric.id === "replies-received") {
+      return {
+        ...metric,
+        label: "Inbound replies",
+        value: source.inboundReplies,
+        trend: unavailableTrend,
+        sparkline: [],
+      }
+    }
+    if (metric.id === "interested-leads") {
+      return { ...metric, value: source.interestedLeads, trend: unavailableTrend, sparkline: [] }
+    }
+    if (metric.id === "pending-approvals") {
+      return { ...metric, value: source.pendingApprovals, trend: unavailableTrend, sparkline: [] }
+    }
+    return metric
+  })
+}
+
+function toActivityEvent(log: AuditLogEntry): ActivityEvent {
+  const isSending = log.event.toLowerCase().includes("outbound") ||
+    log.event.toLowerCase().includes("email")
+  return {
+    id: log.id,
+    kind: "handled",
+    category: isSending ? "sending" : "agent",
+    title: log.event,
+    description: log.classification
+      ? `${log.classification} · ${log.outcome}`
+      : `Outcome: ${log.outcome}`,
+    actor: log.source,
+    occurredAt: log.timestamp,
+  }
+}
+
 export function DashboardProvider({ children }: DashboardProviderProps) {
   const [demoState] = useState<DashboardDemoState>(() => getDemoStateFromUrl())
   const [overrideState, setOverrideState] = useState<FetchableState | null>(null)
   const [snapshot, setSnapshot] = useState<DashboardSnapshot | null>(null)
   const [conversations, setConversations] = useState<Conversation[]>([])
+  const [backendAlerts, setBackendAlerts] = useState<RelayPriorityAlert[] | null>(null)
   const [loadState, setLoadState] = useState<DashboardLoadState>("loading")
   const [errorMessage, setErrorMessage] = useState<string | null>(null)
   const [isRefreshing, setIsRefreshing] = useState(false)
@@ -146,28 +239,52 @@ export function DashboardProvider({ children }: DashboardProviderProps) {
       setErrorMessage(null)
 
       try {
-        const [data, conversationData, leadsData, rulesData, logsData] = await Promise.all([
+        const [data, conversationData, leadsData, rulesData, logsData, alertsData, systemStatus, metricsData] = await Promise.all([
           fetchDashboardSnapshot(state),
           getConversations(),
           getLeads().catch(() => [] as Lead[]),
           getAgentRules().catch(() => null),
-          getAuditLogs().catch(() => [] as AuditLogEntry[]),
+          getAuditLogs(),
+          API_MODE === "backend" ? getAlerts() : Promise.resolve(null),
+          API_MODE === "backend" ? getAgentStatus() : Promise.resolve(null),
+          API_MODE === "backend" ? getMetrics() : Promise.resolve(null),
         ])
         if (currentRequest !== requestId.current) return
 
         setConversations(conversationData)
+        setBackendAlerts(alertsData)
         setLeads(leadsData)
         setAgentRules(rulesData)
         setAuditLogs(logsData)
-        setSnapshot(
-          mergeSnapshot(
-            {
-              ...data,
-              system: { ...data.system, lastUpdatedAt: data.generatedAt },
-            },
-            conversationData,
-          ),
+        const merged = mergeSnapshot(
+          {
+            ...data,
+            system: { ...data.system, lastUpdatedAt: data.generatedAt },
+          },
+          conversationData,
         )
+        if (alertsData) merged.alerts = alertsData.map(toDashboardAlertFromRelay)
+        if (systemStatus) {
+          merged.system = {
+            ...merged.system,
+            state: systemStatus.state,
+            lastUpdatedAt: systemStatus.updatedAt,
+          }
+        }
+        if (metricsData) {
+          merged.metrics = metricsWithBackendValues(merged.metrics, metricsData.metrics)
+        }
+        if (API_MODE === "backend") {
+          merged.activity = logsData.slice(0, 20).map(toActivityEvent)
+          merged.deliverability = {
+            inboxRate: 0,
+            healthyDomains: 0,
+            totalDomains: 0,
+            note: "Deliverability metrics are not available from the backend API.",
+            domains: [],
+          }
+        }
+        setSnapshot(merged)
         setLoadState("ready")
       } catch (error) {
         if (currentRequest !== requestId.current) return
@@ -290,15 +407,15 @@ export function DashboardProvider({ children }: DashboardProviderProps) {
           normalizedAction === "approve"
             ? `Draft approved for ${updated.leadName}`
             : normalizedAction === "edit"
-              ? `Edited reply sent for ${updated.leadName}`
+              ? `Reply draft updated for ${updated.leadName}`
               : normalizedAction === "take-over"
                 ? `${actor} took over the thread with ${updated.leadName}`
                 : `Alert dismissed for ${updated.leadName}`
         const description =
           normalizedAction === "approve"
-            ? `${updated.company} · Reply marked as sent (mock)`
+            ? `${updated.company} · Human approval recorded; no email sent`
             : normalizedAction === "edit"
-              ? `${updated.company} · Edited reply marked as sent (mock)`
+              ? `${updated.company} · Edited draft saved; no email sent`
               : normalizedAction === "take-over"
                 ? `${updated.company} · Human takeover active`
                 : `${updated.company} · Removed from review queue`
@@ -324,7 +441,7 @@ export function DashboardProvider({ children }: DashboardProviderProps) {
               {
                 id: `activity-${updated.id}-${Date.now()}`,
                 kind: "handled",
-                category: normalizedAction === "approve" || normalizedAction === "edit" ? "sending" : "agent",
+                category: "agent",
                 title,
                 description,
                 actor,
@@ -346,6 +463,17 @@ export function DashboardProvider({ children }: DashboardProviderProps) {
     try {
       const result = await submitAlertAction(alertId, input)
       applyConversationUpdate(result.conversation, input.action)
+      if (API_MODE === "backend") {
+        setBackendAlerts((previous) => previous?.map((alert) => alert.id === alertId ? result.alert : alert) ?? null)
+        setSnapshot((previous) => previous
+          ? {
+              ...previous,
+              alerts: previous.alerts.map((alert) =>
+                alert.id === alertId ? toDashboardAlertFromRelay(result.alert) : alert,
+              ),
+            }
+          : previous)
+      }
       void refreshAuditLogs()
       void refreshLeads()
       return result
@@ -355,7 +483,19 @@ export function DashboardProvider({ children }: DashboardProviderProps) {
   }, [applyConversationUpdate, refreshAuditLogs, refreshLeads])
 
   const resolveAlert = useCallback(
-    async (alertId: string, action: AlertAction) => {
+    async (alertId: string, action: AlertAction, finalReply?: string) => {
+      if (API_MODE === "backend") {
+        const alert = backendAlerts?.find((item) => item.id === alertId)
+        if (!alert) throw new Error("Alert not found.")
+        const input: SubmitAlertActionInput =
+          action === "approve"
+            ? { action: "approve", finalReply: finalReply ?? alert.suggestedReply }
+            : action === "take-over"
+              ? { action: "takeover" }
+              : { action: "dismiss" }
+        await submitConversationAction(alertId, input)
+        return
+      }
       // Keep existing Overview dialog working by routing through shared action path.
       const conversationId = alertId.replace(/^alert-/, "")
       const conversation = conversations.find((c) => c.id === conversationId || `alert-${c.id}` === alertId)
@@ -372,13 +512,13 @@ export function DashboardProvider({ children }: DashboardProviderProps) {
 
       const input: SubmitAlertActionInput =
         action === "approve"
-          ? { action: "approve", finalReply: conversation.suggestedReply }
+          ? { action: "approve", finalReply: finalReply ?? conversation.suggestedReply }
           : action === "take-over"
             ? { action: "takeover" }
             : { action: "dismiss" }
       await submitConversationAction(`alert-${conversation.id}`, input)
     },
-    [conversations, submitConversationAction],
+    [backendAlerts, conversations, submitConversationAction],
   )
 
   const setSendingPaused = useCallback(async (paused: boolean) => {
@@ -386,9 +526,8 @@ export function DashboardProvider({ children }: DashboardProviderProps) {
 
     try {
       const result = await setGlobalSendingPaused(paused)
-      const state = result.paused ? "paused" : "running"
+      const state = result.state
       const occurredAt = result.updatedAt ?? new Date().toISOString()
-      void refreshAuditLogs()
 
       setSnapshot((previous) => {
         if (!previous) return previous
@@ -400,28 +539,29 @@ export function DashboardProvider({ children }: DashboardProviderProps) {
             state,
             lastUpdatedAt: occurredAt,
           },
-          activity: [
-            {
-              id: `activity-sending-${Date.now()}`,
-              kind: "pause",
-              category: "agent",
-              title: paused
-                ? "All automated sending paused"
-                : "Automated sending resumed",
-              description: paused
-                ? "Paused by operator · Replies still arrive"
-                : "Resumed by operator · Daily cap continues",
-              actor: "Maya Chen",
-              occurredAt,
-            },
-            ...previous.activity,
-          ],
+          activity: result.source === "mock"
+            ? [
+                {
+                  id: `activity-sending-${Date.now()}`,
+                  kind: "pause",
+                  category: "agent",
+                  title: paused ? "All automated sending paused" : "Automated sending resumed",
+                  description: paused
+                    ? "Paused by operator · Replies still arrive"
+                    : "Resumed by operator · Daily cap continues",
+                  actor: "Maya Chen",
+                  occurredAt,
+                },
+                ...previous.activity,
+              ]
+            : previous.activity,
         }
       })
+      if (result.source === "backend") void refresh()
     } finally {
       setIsUpdatingSystem(false)
     }
-  }, [])
+  }, [refresh])
 
 
 
@@ -474,7 +614,10 @@ export function DashboardProvider({ children }: DashboardProviderProps) {
     }
   }, [refreshConversations, refreshLeads, refreshAuditLogs])
 
-  const relayAlerts = useMemo(() => conversations.map(toPriorityAlert), [conversations])
+  const relayAlerts = useMemo(
+    () => API_MODE === "backend" ? backendAlerts ?? [] : conversations.map(toPriorityAlert),
+    [backendAlerts, conversations],
+  )
 
   const pendingAlertCount = conversations.filter((c) => c.reviewStatus === "needs_review").length
 

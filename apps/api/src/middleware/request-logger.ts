@@ -3,6 +3,10 @@ import { randomUUID } from "node:crypto";
 import { pinoHttp } from "pino-http";
 import { logger } from "../logger.ts";
 
+export function requestUrlForLogging(url: string | undefined): string | undefined {
+  return url?.split("?", 1)[0];
+}
+
 export const requestLogger = pinoHttp({
   logger,
 
@@ -21,7 +25,7 @@ export const requestLogger = pinoHttp({
       return {
         id: request.id,
         method: request.method,
-        url: request.url,
+        url: requestUrlForLogging(request.url),
         remoteAddress: request.socket?.remoteAddress,
       };
     },

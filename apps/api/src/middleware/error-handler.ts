@@ -1,10 +1,11 @@
 import type { ErrorRequestHandler, RequestHandler } from "express";
+import { HttpError } from "../errors/http-error.ts";
 import { logger } from "../logger.ts";
 
 export const notFoundHandler: RequestHandler = (request, response) => {
   response.status(404).json({
     error: "Not Found",
-    message: `Cannot ${request.method} ${request.originalUrl}`,
+    message: `Cannot ${request.method} ${request.path}`,
   });
 };
 
@@ -23,7 +24,8 @@ export const errorHandler: ErrorRequestHandler = (error: unknown, request, respo
   }
 
   const message =
-    status < 500 && typeof candidate.message === "string"
+    (status < 500 || (error instanceof HttpError && error.expose)) &&
+    typeof candidate.message === "string"
       ? candidate.message
       : "Internal server error";
   const errorLabel =

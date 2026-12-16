@@ -3,6 +3,14 @@ import dotenv from "dotenv";
 import { z } from "zod";
 
 const durationSchema = z.string().regex(/^[1-9]\d{0,4}(s|m|h|d)$/, "Use a positive duration such as 15m or 30d");
+const optionalEnvString = z.preprocess(
+  (value) => (typeof value === "string" && value.trim() === "" ? undefined : value),
+  z.string().trim().min(1).optional(),
+);
+const optionalEnvUrl = z.preprocess(
+  (value) => (typeof value === "string" && value.trim() === "" ? undefined : value),
+  z.string().trim().url().optional(),
+);
 
 dotenv.config({
   path: fileURLToPath(new URL("../../.env", import.meta.url)),
@@ -52,6 +60,24 @@ const environmentSchema = z.object({
     .trim()
     .min(1)
     .refine((value) => /^postgres(?:ql)?:\/\//.test(value), "Must be a PostgreSQL connection URL"),
+  GOOGLE_CLIENT_ID: optionalEnvString,
+  GOOGLE_CLIENT_SECRET: optionalEnvString,
+  GOOGLE_REDIRECT_URI: optionalEnvUrl.refine(
+    (value) => value === undefined || /^https?:\/\//.test(value),
+    "Must use HTTP or HTTPS",
+  ),
+  TOKEN_ENCRYPTION_KEY: optionalEnvString,
+  TOKEN_ENCRYPTION_KEY_VERSION: optionalEnvString.refine(
+    (value) => value === undefined || value.length <= 64,
+    "Must not exceed 64 characters",
+  ),
+  EMBEDDING_API_KEY: optionalEnvString,
+  EMBEDDING_MODEL: z.string().trim().min(1).max(200).default("text-embedding-3-small"),
+  GEMINI_API_KEY: optionalEnvString,
+  AI_INTELLIGENCE_MODEL: z.string().trim().min(1).max(200).default("gemini-2.5-flash-lite"),
+  AI_REPLY_DRAFT_MODEL: z.string().trim().min(1).max(200).default("gemini-2.5-flash-lite"),
+  KNOWLEDGE_CHUNK_SIZE: z.coerce.number().int().min(100).max(6000).default(2400),
+  KNOWLEDGE_CHUNK_OVERLAP: z.coerce.number().int().min(0).max(5999).default(240),
 }).superRefine((configuration, context) => {
   if (configuration.NODE_ENV === "production" && !configuration.AUTH_COOKIE_SECURE) {
     context.addIssue({
@@ -65,6 +91,24 @@ const environmentSchema = z.object({
       code: "custom",
       path: ["AUTH_COOKIE_SECURE"],
       message: "Must be true when AUTH_COOKIE_SAME_SITE is none",
+    });
+  }
+  if (
+    configuration.NODE_ENV === "production" &&
+    configuration.GOOGLE_REDIRECT_URI &&
+    !configuration.GOOGLE_REDIRECT_URI.startsWith("https://")
+  ) {
+    context.addIssue({
+      code: "custom",
+      path: ["GOOGLE_REDIRECT_URI"],
+      message: "Must use HTTPS in production",
+    });
+  }
+  if (configuration.KNOWLEDGE_CHUNK_OVERLAP >= configuration.KNOWLEDGE_CHUNK_SIZE) {
+    context.addIssue({
+      code: "custom",
+      path: ["KNOWLEDGE_CHUNK_OVERLAP"],
+      message: "Must be smaller than KNOWLEDGE_CHUNK_SIZE",
     });
   }
 });

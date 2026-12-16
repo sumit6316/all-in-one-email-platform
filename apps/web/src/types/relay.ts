@@ -111,6 +111,7 @@ export interface AgentStatus {
 
 export interface GlobalPauseState {
   paused: boolean
+  state: AgentRunState
   updatedAt: string
   source: "mock" | "backend"
 }
@@ -235,7 +236,7 @@ export interface AgentRules {
   updatedAt: string
 }
 
-export type AuditOutcome = "Sent" | "Held for Approval" | "Blocked" | "Taken Over" | "Dismissed" | "Updated"
+export type AuditOutcome = "Sent" | "Held for Approval" | "Blocked" | "Taken Over" | "Dismissed" | "Updated" | "Failed" | "Cancelled"
 
 export interface AuditLogEntry {
   id: string
@@ -247,6 +248,19 @@ export interface AuditLogEntry {
   confidence?: number
   ruleApplied?: string
   outcome: AuditOutcome
-  source: "mock" | "backend" | "user"
+  source: "mock" | "backend" | "user" | "provider" | "worker"
   details?: string
+}
+
+export interface AnalyticsMetricsResponse {
+  from: string
+  to: string
+  metrics: {
+    totalLeads: number
+    outboundMessagesSubmitted: number
+    inboundReplies: number
+    interestedLeads: number
+    pendingApprovals: number
+    blockedActions: number
+  }
 }

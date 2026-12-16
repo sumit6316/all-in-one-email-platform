@@ -27,7 +27,7 @@ export interface DashboardContextValue {
   isSimulatingInbound: boolean
   refresh: () => void
   retry: () => void
-  resolveAlert: (alertId: string, action: AlertAction) => Promise<void>
+  resolveAlert: (alertId: string, action: AlertAction, finalReply?: string) => Promise<void>
   setSendingPaused: (paused: boolean) => Promise<void>
   refreshConversations: () => Promise<void>
   submitConversationAction: (alertId: string, input: SubmitAlertActionInput) => Promise<SubmitAlertActionResult>

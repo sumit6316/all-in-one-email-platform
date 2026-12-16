@@ -3,9 +3,15 @@ import { createApp } from "./app.ts";
 import { env } from "./config/env.ts";
 import { prisma } from "./db/prisma.ts";
 import { logger } from "./logger.ts";
+import { createPrismaFollowUpWorker } from "./modules/follow-ups/follow-up.worker.ts";
+import { createPrismaRulesExecutionWorker } from "./modules/rules/rules.execution.worker.ts";
 
 const server = createServer(createApp());
+const followUpWorker = createPrismaFollowUpWorker(prisma);
+const rulesExecutionWorker = createPrismaRulesExecutionWorker(prisma);
 let shuttingDown = false;
+followUpWorker.start();
+rulesExecutionWorker.start();
 
 server.on("listening", () => {
   logger.info({ host: env.HOST, port: env.PORT }, "API server listening");
@@ -20,6 +26,8 @@ async function shutdown(signal: NodeJS.Signals) {
   if (shuttingDown) return;
   shuttingDown = true;
   logger.info({ signal }, "Graceful shutdown started");
+  await followUpWorker.stop();
+  await rulesExecutionWorker.stop();
 
   const forceCloseTimer = setTimeout(() => {
     logger.warn("Graceful shutdown timed out; closing active connections");

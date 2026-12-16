@@ -30,6 +30,7 @@ export function AgentStatusPanel({ system }: AgentStatusPanelProps) {
   const [controlError, setControlError] = useState<string | null>(null)
 
   const isPaused = system.state === "paused"
+  const isError = system.state === "error"
   const takeovers = system.humanTakeovers
   const capPercentage = Math.min(
     100,
@@ -41,8 +42,8 @@ export function AgentStatusPanel({ system }: AgentStatusPanelProps) {
 
     try {
       await setSendingPaused(!isPaused)
-    } catch {
-      setControlError("The sending control could not be updated. Try again.")
+    } catch (error) {
+      setControlError(error instanceof Error ? error.message : "The sending control could not be updated.")
     }
   }
 
@@ -54,13 +55,15 @@ export function AgentStatusPanel({ system }: AgentStatusPanelProps) {
           <span
             className={cn(
               "inline-flex items-center gap-1.5 rounded-[4px] px-2 py-1 text-label font-medium",
-              isPaused
-                ? "bg-gold-soft text-gold-strong"
-                : "bg-sage-soft text-sage-strong",
+              isError
+                ? "bg-clay-soft text-clay-strong"
+                : isPaused
+                  ? "bg-gold-soft text-gold-strong"
+                  : "bg-sage-soft text-sage-strong",
             )}
           >
-            <StatusDot tone={isPaused ? "gold" : "sage"} pulse={!isPaused} />
-            {isPaused ? "Paused" : "Running"}
+            <StatusDot tone={isError ? "clay" : isPaused ? "gold" : "sage"} pulse={!isPaused && !isError} />
+            {isError ? "Error" : isPaused ? "Paused" : "Running"}
           </span>
         }
       >
@@ -207,9 +210,9 @@ export function AgentStatusPanel({ system }: AgentStatusPanelProps) {
               )}
             >
               {controlError ??
-                (isPaused
-                  ? "All automated sending is stopped."
-                  : "Stops every automated send immediately.")}
+                  (isPaused
+                    ? "Outbound sending, follow-ups, and automation are paused."
+                    : "Pauses outbound sending, follow-ups, and automation.")}
             </p>
           </div>
         </div>

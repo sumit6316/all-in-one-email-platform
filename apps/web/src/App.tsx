@@ -11,11 +11,19 @@ import { AgentConfigPage } from "@/pages/agent-config-page"
 import { AnalyticsPage } from "@/pages/analytics-page"
 import { ConversationsPage } from "@/pages/conversations-page"
 import { LeadsPage } from "@/pages/leads-page"
+import { KnowledgeBasePage } from "@/pages/knowledge-base-page"
+import { EmailAccountsPage } from "@/pages/email-accounts-page"
 import { OverviewPage } from "@/pages/overview-page"
 import { SettingsPage } from "@/pages/settings-page"
 import { DashboardProvider } from "@/providers/dashboard-provider"
+import { AuthProvider } from "@/providers/auth-provider"
+import { useAuth } from "@/providers/auth-context"
+import { AuthPage } from "@/pages/auth-page"
+import { TenantSelectionPage } from "@/pages/tenant-selection-page"
+import { API_MODE } from "@/services/http-client"
 
 function AppShell() {
+  const auth = useAuth()
   const { section, navigate } = useHashRoute()
   const { pendingAlertCount } = useDashboard()
   const [mobileNavOpen, setMobileNavOpen] = useState(false)
@@ -68,6 +76,23 @@ function AppShell() {
           onNavigate={navigate}
           onOpenMenu={() => setMobileNavOpen(true)}
           onOpenPipelineTrace={() => setPipelineOpen(true)}
+          account={
+            auth.user
+              ? {
+                  name: auth.user.name,
+                  email: auth.user.email,
+                  role:
+                    auth.memberships.find(
+                      (membership) => membership.tenant.id === auth.activeTenant?.id,
+                    )?.role.name ?? "Member",
+                  workspace: auth.activeTenant?.name ?? "",
+                }
+              : undefined
+          }
+          memberships={auth.memberships}
+          activeTenantId={auth.activeTenant?.id ?? null}
+          onSelectTenant={auth.selectTenant}
+          onLogout={API_MODE === "backend" ? auth.logout : undefined}
         />
 
         <main
@@ -88,6 +113,10 @@ function AppShell() {
               <ConversationsPage initialFilter={section === "alerts" ? "needs_review" : "all"} />
             ) : section === "leads" ? (
               <LeadsPage />
+            ) : section === "knowledge" ? (
+              <KnowledgeBasePage />
+            ) : section === "accounts" ? (
+              <EmailAccountsPage />
             ) : section === "agent" ? (
               <AgentConfigPage />
             ) : section === "analytics" ? (
@@ -106,12 +135,41 @@ function AppShell() {
   )
 }
 
-export default function App() {
-  return (
-    <TooltipProvider delayDuration={250}>
+function AuthenticatedApp() {
+  const auth = useAuth()
+
+  if (API_MODE === "mock") {
+    return (
       <DashboardProvider>
         <AppShell />
       </DashboardProvider>
+    )
+  }
+
+  if (auth.status === "restoring") {
+    return (
+      <main className="grid min-h-svh place-items-center bg-background px-4">
+        <p className="text-caption text-ink-soft" role="status">Restoring your session…</p>
+      </main>
+    )
+  }
+
+  if (!auth.user) return <AuthPage />
+  if (!auth.activeTenant) return <TenantSelectionPage />
+
+  return (
+    <DashboardProvider key={auth.activeTenant.id}>
+      <AppShell />
+    </DashboardProvider>
+  )
+}
+
+export default function App() {
+  return (
+    <TooltipProvider delayDuration={250}>
+      <AuthProvider>
+        <AuthenticatedApp />
+      </AuthProvider>
     </TooltipProvider>
   )
 }

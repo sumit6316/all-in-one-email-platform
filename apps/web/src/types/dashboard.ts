@@ -78,7 +78,7 @@ export interface ActivityEvent {
   occurredAt: string
 }
 
-export type AgentRunState = "running" | "paused"
+export type AgentRunState = "running" | "paused" | "error"
 
 export interface HumanTakeover {
   id: string

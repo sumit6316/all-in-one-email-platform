@@ -1,7 +1,9 @@
 import {
   ChartColumn,
+  BookOpenText,
   Inbox,
   LayoutDashboard,
+  Mail,
   MessagesSquare,
   Settings,
   Users,
@@ -14,6 +16,8 @@ export type SectionId =
   | "alerts"
   | "conversations"
   | "leads"
+  | "knowledge"
+  | "accounts"
   | "analytics"
   | "agent"
   | "settings"
@@ -60,6 +64,18 @@ export const navigationGroups: NavGroup[] = [
         label: "Leads",
         icon: Users,
         description: "Contacts, enrichment status and sequence membership.",
+      },
+      {
+        id: "knowledge",
+        label: "Knowledge Base",
+        icon: BookOpenText,
+        description: "Manage tenant knowledge sources and their human approval status.",
+      },
+      {
+        id: "accounts",
+        label: "Email Accounts",
+        icon: Mail,
+        description: "Connect and manage tenant Gmail accounts.",
       },
       {
         id: "analytics",

@@ -147,6 +147,14 @@ export class PrismaAuthRepository implements AuthRepository {
         },
       });
 
+      await transaction.systemControl.create({
+        data: {
+          tenantId: tenant.id,
+          state: "running",
+          sendingPaused: false,
+        },
+      });
+
       const role = await transaction.role.create({
         data: {
           tenantId: tenant.id,

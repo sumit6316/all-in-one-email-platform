@@ -7,15 +7,15 @@
  * - Backend mode: when VITE_API_URL is configured. Uses REST endpoints and
  *   connects to GET /api/events for real SSE pipeline events.
  *
- * Backend contracts are documented as EXPECTED and must be confirmed with Sumit.
- * Do not treat these shapes as guaranteed until backend alignment is complete.
+ * Backend requests are centralized here; mock mode remains the default when
+ * VITE_API_URL is empty.
  */
 
 import type {
   AgentStatus,
+  AnalyticsMetricsResponse,
   AgentRules,
   AlertActionType,
-  ApiEnvelope,
   AuditLogEntry,
   Conversation,
   GlobalPauseState,
@@ -33,25 +33,29 @@ import type {
   SimulateInboundPayload,
 } from "@/types/relay"
 import type { AgentRunState } from "@/types/dashboard"
+import type { EmailAccount, GmailSyncSummary } from "@/types/email-account"
+import type { KnowledgeCategory, KnowledgeSource, KnowledgeSourcesPage } from "@/types/knowledge"
 import { createMockConversations, toPriorityAlert } from "@/services/mock/conversations-data"
+import { getAccessToken } from "@/services/auth-session"
+import { refreshAccessToken } from "@/services/auth-api"
+import {
+  API_BASE_URL,
+  API_MODE,
+  DEFAULT_TIMEOUT_MS,
+  requestAuthenticatedJson,
+  refreshAfterUnauthorized,
+  type ApiError,
+  type ApiMode,
+} from "@/services/http-client"
 
-export type ApiMode = "mock" | "backend"
+export { API_BASE_URL, API_MODE }
+export type { ApiError, ApiMode }
 export type PipelineConnectionStatus = "disconnected" | "connecting" | "connected" | "mock"
-
-export interface ApiError extends Error {
-  status?: number
-  details?: unknown
-}
 
 export interface SseSubscription {
   unsubscribe: () => void
 }
 
-const RAW_BASE_URL = (import.meta.env.VITE_API_URL ?? "").trim().replace(/\/$/, "")
-export const API_BASE_URL = RAW_BASE_URL
-export const API_MODE: ApiMode = API_BASE_URL ? "backend" : "mock"
-
-const DEFAULT_TIMEOUT_MS = 12_000
 const SSE_RECONNECT_MS = 2_000
 const MOCK_DELAY_MS = 420
 
@@ -82,77 +86,12 @@ function wait(ms: number) {
   })
 }
 
-function toApiError(error: unknown, fallback = "Request failed."): ApiError {
-  if (error && typeof error === "object" && "message" in error) {
-    const err = error as { message?: unknown; status?: unknown; details?: unknown }
-    const apiError = new Error(
-      typeof err.message === "string" && err.message ? err.message : fallback,
-    ) as ApiError
-    if (typeof err.status === "number") apiError.status = err.status
-    apiError.details = err.details
-    return apiError
-  }
-
-  return new Error(fallback) as ApiError
-}
-
-async function parseResponse<T>(response: Response): Promise<T> {
-  const contentType = response.headers.get("content-type") ?? ""
-  const isJson = contentType.includes("application/json")
-  const payload = isJson ? ((await response.json()) as unknown) : await response.text()
-
-  if (!response.ok) {
-    const message =
-      typeof payload === "object" && payload && "message" in payload && typeof payload.message === "string"
-        ? payload.message
-        : typeof payload === "object" && payload && "error" in payload && typeof payload.error === "string"
-          ? payload.error
-          : `Request failed (${response.status}).`
-    const error = new Error(message) as ApiError
-    error.status = response.status
-    error.details = payload
-    throw error
-  }
-
-  // Support either raw payloads or { data } envelopes.
-  if (payload && typeof payload === "object" && "data" in (payload as Record<string, unknown>)) {
-    const envelope = payload as ApiEnvelope<T>
-    if (envelope.data !== undefined) return envelope.data
-  }
-
-  return payload as T
-}
-
 async function request<T>(path: string, init: RequestInit = {}, timeoutMs = DEFAULT_TIMEOUT_MS): Promise<T> {
   if (!API_BASE_URL) {
     throw new Error("Backend mode is not configured (VITE_API_URL is empty).")
   }
 
-  const controller = new AbortController()
-  const timeout = window.setTimeout(() => controller.abort(), timeoutMs)
-
-  try {
-    const response = await fetch(`${API_BASE_URL}${path}`, {
-      ...init,
-      headers: {
-        "Content-Type": "application/json",
-        ...(init.headers ?? {}),
-      },
-      signal: controller.signal,
-    })
-
-    return await parseResponse<T>(response)
-  } catch (error) {
-    if (error instanceof DOMException && error.name === "AbortError") {
-      const timeoutError = new Error("The request timed out. Please try again.") as ApiError
-      timeoutError.status = 408
-      throw timeoutError
-    }
-
-    throw toApiError(error)
-  } finally {
-    window.clearTimeout(timeout)
-  }
+  return requestAuthenticatedJson(path, init, refreshAccessToken, { timeoutMs })
 }
 
 function emitTrace(event: PipelineTraceEvent) {
@@ -207,18 +146,19 @@ export function subscribePipelineTrace(listener: TraceListener): SseSubscription
   }
 }
 
-let eventSource: EventSource | null = null
+let eventController: AbortController | null = null
 let reconnectTimer: number | null = null
 let reconnectAttempts = 0
+let lastPipelineEventId: string | null = null
 
 function closeSse() {
   if (reconnectTimer !== null) {
     window.clearTimeout(reconnectTimer)
     reconnectTimer = null
   }
-  if (eventSource) {
-    eventSource.close()
-    eventSource = null
+  if (eventController) {
+    eventController.abort()
+    eventController = null
   }
 }
 
@@ -264,47 +204,121 @@ export function connectPipelineEvents(): SseSubscription {
     return { unsubscribe: () => {} }
   }
 
-  if (eventSource || reconnectTimer !== null) {
+  if (eventController || reconnectTimer !== null) {
     return { unsubscribe: () => {} }
+  }
+
+  const scheduleReconnect = () => {
+    if (reconnectTimer !== null) return
+    reconnectAttempts += 1
+    const delay = Math.min(SSE_RECONNECT_MS * reconnectAttempts, 10_000)
+    reconnectTimer = window.setTimeout(() => {
+      reconnectTimer = null
+      open()
+    }, delay)
+  }
+
+  const consumeStream = async (controller: AbortController) => {
+    const fetchWithToken = (token: string | null) => {
+      const headers = new Headers()
+      if (token) headers.set("Authorization", `Bearer ${token}`)
+      if (lastPipelineEventId) headers.set("Last-Event-ID", lastPipelineEventId)
+      return fetch(`${API_BASE_URL}/api/events`, {
+        credentials: "include",
+        headers,
+        signal: controller.signal,
+      })
+    }
+
+    const tokenUsed = getAccessToken()
+    let response = await fetchWithToken(tokenUsed)
+    if (response.status === 401 && tokenUsed) {
+      const retryToken = await refreshAfterUnauthorized(tokenUsed, refreshAccessToken)
+      response = await fetchWithToken(retryToken)
+    }
+
+    if (!response.ok) {
+      throw new Error(`Pipeline event stream failed (${response.status}).`)
+    }
+    if (!response.body) {
+      throw new Error("Pipeline event stream did not provide a response body.")
+    }
+
+    reconnectAttempts = 0
+    emitConnectionStatus("connected")
+    const reader = response.body.getReader()
+    const decoder = new TextDecoder()
+    let buffer = ""
+    let dataLines: string[] = []
+    let eventName: string | null = null
+
+    const dispatch = () => {
+      if (dataLines.length > 0 && (eventName === null || eventName === "PIPELINE_TRACE")) {
+        try {
+          const trace = normalizeBackendTrace(JSON.parse(dataLines.join("\n")) as unknown)
+          if (trace) emitTrace(trace)
+        } catch {
+          // Ignore malformed SSE payloads; backend contract may evolve.
+        }
+      }
+      dataLines = []
+      eventName = null
+    }
+
+    try {
+      while (!controller.signal.aborted) {
+        const { done, value } = await reader.read()
+        if (done) break
+        buffer += decoder.decode(value, { stream: true })
+        let newlineIndex = buffer.indexOf("\n")
+        while (newlineIndex !== -1) {
+          const line = buffer.slice(0, newlineIndex).replace(/\r$/, "")
+          buffer = buffer.slice(newlineIndex + 1)
+          if (line === "") {
+            dispatch()
+          } else if (!line.startsWith(":")) {
+            const separator = line.indexOf(":")
+            const field = separator < 0 ? line : line.slice(0, separator)
+            const rawValue = separator < 0 ? "" : line.slice(separator + 1)
+            const fieldValue = rawValue.startsWith(" ") ? rawValue.slice(1) : rawValue
+            if (field === "data") dataLines.push(fieldValue)
+            if (field === "event") eventName = fieldValue
+            if (field === "id" && fieldValue && !fieldValue.includes("\0")) {
+              lastPipelineEventId = fieldValue
+            }
+          }
+          newlineIndex = buffer.indexOf("\n")
+        }
+      }
+    } finally {
+      await reader.cancel().catch(() => undefined)
+      reader.releaseLock()
+    }
+
+    if (buffer.length > 0 && buffer.startsWith("data:")) {
+      dataLines.push(buffer.slice(5).replace(/^ /, "").replace(/\r$/, ""))
+    }
+    if (dataLines.length > 0) dispatch()
   }
 
   const open = () => {
     closeSse()
     emitConnectionStatus("connecting")
-    const source = new EventSource(`${API_BASE_URL}/api/events`)
-    eventSource = source
-
-    source.onopen = () => {
-      reconnectAttempts = 0
-      emitConnectionStatus("connected")
-    }
-
-    const handleMessage = (message: MessageEvent<string>) => {
-      try {
-        const data = JSON.parse(message.data) as unknown
-        const trace = normalizeBackendTrace(data)
-        if (trace) emitTrace(trace)
-      } catch {
-        // Ignore malformed SSE payloads; backend contract may evolve.
-      }
-    }
-
-    // EXPECTED: backend emits named PIPELINE_TRACE events; also accept default messages.
-    source.addEventListener("PIPELINE_TRACE", handleMessage as EventListener)
-    source.onmessage = handleMessage
-
-    source.onerror = () => {
-      source.close()
-      if (eventSource === source) eventSource = null
-      emitConnectionStatus("disconnected")
-      if (reconnectTimer !== null) return
-      reconnectAttempts += 1
-      const delay = Math.min(SSE_RECONNECT_MS * reconnectAttempts, 10_000)
-      reconnectTimer = window.setTimeout(() => {
-        reconnectTimer = null
-        open()
-      }, delay)
-    }
+    const controller = new AbortController()
+    eventController = controller
+    void consumeStream(controller)
+      .catch(() => {
+        if (controller.signal.aborted) return
+        emitConnectionStatus("disconnected")
+        scheduleReconnect()
+      })
+      .finally(() => {
+        if (eventController === controller) eventController = null
+        if (!controller.signal.aborted) {
+          emitConnectionStatus("disconnected")
+          scheduleReconnect()
+        }
+      })
   }
 
   open()
@@ -319,6 +333,7 @@ export function connectPipelineEvents(): SseSubscription {
 
 export function disconnectPipelineEvents() {
   closeSse()
+  lastPipelineEventId = null
   if (API_MODE === "backend") emitConnectionStatus("disconnected")
 }
 
@@ -336,16 +351,26 @@ export async function getAgentStatus(): Promise<AgentStatus> {
 
   const data = await request<Partial<AgentStatus> & { paused?: boolean; sendingPaused?: boolean }>("/api/system/status")
   const paused = Boolean(data.sendingPaused ?? data.paused ?? data.state === "paused")
+  const state: AgentRunState = data.state === "error"
+    ? "error"
+    : paused
+      ? "paused"
+      : "running"
   return {
-    state: (data.state ?? (paused ? "paused" : "running")) as AgentRunState,
+    state,
     sendingPaused: paused,
     pauseReason: data.pauseReason ?? null,
     updatedAt: data.updatedAt ?? new Date().toISOString(),
   }
 }
 
+export async function getMetrics(): Promise<AnalyticsMetricsResponse | null> {
+  if (API_MODE === "mock") return null
+  return request<AnalyticsMetricsResponse>("/api/metrics")
+}
+
 /**
- * Global pause/resume. Controls outbound sending only.
+ * Global pause/resume. Controls outbound, follow-up, and rules workers.
  * EXPECTED backend: POST /api/system/pause { paused: boolean }
  * Response shape is handled defensively.
  */
@@ -363,6 +388,7 @@ export async function setGlobalSendingPaused(paused: boolean): Promise<GlobalPau
     })
     return {
       paused: mockState.paused,
+      state: mockState.paused ? "paused" : "running",
       updatedAt: mockState.updatedAt,
       source: "mock",
     }
@@ -390,6 +416,7 @@ export async function setGlobalSendingPaused(paused: boolean): Promise<GlobalPau
 
   return {
     paused: nextPaused,
+    state: (data as { state?: AgentRunState }).state ?? (nextPaused ? "paused" : "running"),
     updatedAt: (data as PauseResponse).updatedAt ?? new Date().toISOString(),
     source: "backend",
   }
@@ -535,20 +562,9 @@ export async function submitAlertAction(
       }
       const body = (input.finalReply ?? next.suggestedReply).trim()
       if (!body) throw new Error("Reply cannot be empty.")
-      next.messages.push({
-        id: createId("msg"),
-        conversationId: next.id,
-        direction: "outbound",
-        fromEmail: "maya@vestralabs.com",
-        toEmail: next.leadEmail,
-        subject: `Re: ${next.subject.replace(/^Re:\s*/i, "")}`,
-        body,
-        sentAt: now,
-        status: "sent",
-      })
       next.suggestedReply = body
       next.reviewStatus = "approved"
-      next.status = "closed"
+      next.status = "open"
     } else if (input.action === "dismiss") {
       next.reviewStatus = "dismissed"
       next.status = "closed"
@@ -560,14 +576,14 @@ export async function submitAlertAction(
 
     mockConversations = mockConversations.map((c, i) => (i === index ? next : c))
     recordMockAuditLog({
-      event: input.action === "approve" ? "Draft approved" : input.action === "edit" ? "Edited reply approved" : input.action === "dismiss" ? "Alert dismissed" : "Human takeover",
+      event: input.action === "approve" ? "Draft approved" : input.action === "edit" ? "Reply draft updated" : input.action === "dismiss" ? "Alert dismissed" : "Human takeover",
       leadName: next.leadName,
       leadEmail: next.leadEmail,
       classification: next.intent,
       confidence: next.confidence,
       ruleApplied: input.action === "takeover" || (input.action as string) === "take-over" ? "Human takeover" : next.intent === "angry_legal" ? "Angry/legal escalation guard" : "Human review required",
-      outcome: input.action === "approve" || input.action === "edit" ? "Held for Approval" : input.action === "dismiss" ? "Dismissed" : "Taken Over",
-      details: input.action === "edit" ? "Edited reply marked as sent in mock mode (no real email delivered)." : input.action === "approve" ? "Reply marked as sent in mock mode (no real email delivered)." : undefined,
+      outcome: input.action === "approve" || input.action === "edit" ? "Updated" : input.action === "dismiss" ? "Dismissed" : "Taken Over",
+      details: input.action === "edit" ? "Edited draft saved in mock mode; no email was sent." : input.action === "approve" ? "Human approval recorded in mock mode; no email was sent." : undefined,
     })
     return { ok: true, conversation: next, alert: toPriorityAlert(next), source: "mock" }
   }
@@ -777,6 +793,103 @@ export async function getAuditLogs(): Promise<AuditLogEntry[]> {
   const logs = Array.isArray(data) ? data : Array.isArray(data.logs) ? data.logs : []
   return logs
 }
+
+export async function getKnowledgeSources(page = 1): Promise<KnowledgeSourcesPage> {
+  const query = new URLSearchParams({ page: String(page), limit: "50" })
+  return request<KnowledgeSourcesPage>(`/api/knowledge-base?${query.toString()}`)
+}
+
+export async function createKnowledgeFaq(input: {
+  title: string
+  category: KnowledgeCategory
+  question: string
+  answer: string
+}): Promise<KnowledgeSource> {
+  const result = await request<{ source: KnowledgeSource }>("/api/knowledge-base/faqs", {
+    method: "POST",
+    body: JSON.stringify(input),
+  })
+  return result.source
+}
+
+export async function createKnowledgeDocument(
+  title: string,
+  category: KnowledgeCategory,
+  file: File,
+): Promise<KnowledgeSource> {
+  const query = new URLSearchParams({ title, category })
+  const mimeType = file.type || ({
+    ".pdf": "application/pdf",
+    ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    ".txt": "text/plain",
+  }[file.name.slice(file.name.lastIndexOf(".")).toLowerCase()] ?? "")
+  if (!mimeType) throw new Error("Choose a PDF, DOCX, or plain-text file.")
+  const result = await request<{ source: KnowledgeSource }>(
+    `/api/knowledge-base/documents?${query.toString()}`,
+    {
+      method: "POST",
+      headers: { "Content-Type": mimeType },
+      body: file,
+    },
+  )
+  return result.source
+}
+
+export async function submitKnowledgeSource(entryId: string): Promise<KnowledgeSource> {
+  const result = await request<{ source: KnowledgeSource }>(
+    `/api/knowledge-base/${encodeURIComponent(entryId)}/submit`,
+    { method: "POST" },
+  )
+  return result.source
+}
+
+export async function approveKnowledgeSource(entryId: string): Promise<KnowledgeSource> {
+  const result = await request<{ source: KnowledgeSource }>(
+    `/api/knowledge-base/${encodeURIComponent(entryId)}/approve`,
+    { method: "POST" },
+  )
+  return result.source
+}
+
+export async function rejectKnowledgeSource(entryId: string): Promise<KnowledgeSource> {
+  const result = await request<{ source: KnowledgeSource }>(
+    `/api/knowledge-base/${encodeURIComponent(entryId)}/reject`,
+    { method: "POST", body: JSON.stringify({}) },
+  )
+  return result.source
+}
+
+export async function archiveKnowledgeSource(entryId: string): Promise<void> {
+  await request<void>(`/api/knowledge-base/${encodeURIComponent(entryId)}`, {
+    method: "DELETE",
+  })
+}
+
+export async function getEmailAccounts(): Promise<EmailAccount[]> {
+  const result = await request<{ emailAccounts: EmailAccount[] }>("/api/email-accounts")
+  return result.emailAccounts
+}
+
+export async function getGoogleAuthorizationUrl(): Promise<string> {
+  const result = await request<{ authorizationUrl: string }>("/api/email-accounts/google/connect")
+  const authorizationUrl = new URL(result.authorizationUrl)
+  if (authorizationUrl.origin !== "https://accounts.google.com") {
+    throw new Error("The backend returned an unexpected Google authorization URL.")
+  }
+  return authorizationUrl.toString()
+}
+
+export async function syncEmailAccount(accountId: string): Promise<GmailSyncSummary> {
+  return request<GmailSyncSummary>(`/api/email-accounts/${encodeURIComponent(accountId)}/sync`, {
+    method: "POST",
+  })
+}
+
+export async function disconnectEmailAccount(accountId: string): Promise<void> {
+  await request<void>(`/api/email-accounts/${encodeURIComponent(accountId)}`, {
+    method: "DELETE",
+  })
+}
 export interface SimulateInboundResult {
   accepted: boolean
   source: ApiMode
@@ -954,13 +1067,13 @@ async function runMockPipelineTrace(payload: SimulateInboundPayload, conversatio
 
 /**
  * Simulate inbound reply.
- * Backend mode: POST /api/webhooks/email-inbound.
+ * Backend mode: POST /api/dev/inbound/simulate (development only).
  * Mock mode: emits a timed local PIPELINE_TRACE sequence (clearly marked mock)
  * and updates the shared mock conversation store.
  */
 export async function simulateInboundReply(payload: SimulateInboundPayload): Promise<SimulateInboundResult> {
   if (API_MODE === "backend") {
-    await request<unknown>("/api/webhooks/email-inbound", {
+    await request<unknown>("/api/dev/inbound/simulate", {
       method: "POST",
       body: JSON.stringify(payload),
     })

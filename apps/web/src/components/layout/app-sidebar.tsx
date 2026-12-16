@@ -121,6 +121,7 @@ function AgentMiniCard() {
   const { snapshot } = useDashboard()
   const system = snapshot?.system
   const isPaused = system?.state === "paused"
+  const isError = system?.state === "error"
   const sentPercentage = system
     ? Math.min(100, Math.round((system.sentToday / system.dailyCap) * 100))
     : 0
@@ -129,15 +130,17 @@ function AgentMiniCard() {
     <div className="rounded-lg border border-white/[0.07] bg-white/[0.03] p-3">
       <div className="flex items-center gap-2">
         <StatusDot
-          tone={!system ? "neutral" : isPaused ? "gold" : "sage"}
-          pulse={Boolean(system) && !isPaused}
+          tone={!system ? "neutral" : isError ? "clay" : isPaused ? "gold" : "sage"}
+          pulse={Boolean(system) && !isPaused && !isError}
         />
         <span className="text-caption font-medium text-white/90">
           {!system
             ? "Connecting to agent…"
-            : isPaused
-              ? "Sending paused"
-              : "Agent running"}
+            : isError
+              ? "Agent error"
+              : isPaused
+                ? "Sending paused"
+                : "Agent running"}
         </span>
         <span className="ml-auto font-mono text-label text-white/65">
           {system ? `v${system.agentVersion}` : "—"}

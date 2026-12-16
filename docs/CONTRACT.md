@@ -23,8 +23,19 @@ GET /api/metrics
 Purpose:
 Retrieve dashboard statistics, email activity and lead metrics.
 
-Response schema:
-PENDING BACKEND CONFIRMATION
+Authentication: bearer access token, active tenant, `analytics:read`.
+
+Optional query parameters `from` and `to` are ISO-8601 timestamps with offsets.
+The range is half-open (`from` inclusive, `to` exclusive), defaults to the prior
+30 days through the request time, and is limited to 90 days.
+
+Response:
+`{ from, to, metrics: { totalLeads, outboundMessagesSubmitted, inboundReplies, interestedLeads, pendingApprovals, blockedActions } }`
+
+Definitions: leads created in-range; outbound records with provider submission
+confirmed in-range (not delivered); inbound messages received in-range; leads
+currently marked interested and updated in-range; pending approval requests
+created in-range; and audit events with outcome `Blocked` in-range.
 
 ---
 
@@ -40,8 +51,15 @@ POST /api/alerts/:id/action
 Purpose:
 Approve, edit, dismiss or take over an alert.
 
-Request schema:
-PENDING BACKEND CONFIRMATION
+Authentication: bearer access token, active tenant. Reads require
+`conversations:read`; takeover requires `conversations:takeover`; other action
+requests require `ai:replies:approve`.
+
+Request: `{ action, finalReply? }`, where action is `approve`, `edit`,
+`dismiss`, or `takeover`. The current Alert model has no direct immutable draft
+association, so approve/edit are rejected with 409 until an exact association
+can be established. Alert dismissal is rejected if the conversation has a
+pending approval. Approval never sends email.
 
 ---
 
@@ -54,7 +72,11 @@ Receive incoming emails from the configured email provider.
 
 Important:
 This is a backend webhook, not a normal frontend API.
-The frontend simulator must use a separately agreed demo mechanism.
+The development simulator uses `POST /api/dev/inbound/simulate`, which is
+available only when `NODE_ENV=development`, requires bearer auth and
+`inbound:simulate`, and selects the only connected email account in the active
+tenant. It persists through the inbound processor and does not call Gmail or
+send email. Production Gmail Pub/Sub ingress is not implemented.
 
 ---
 
@@ -69,6 +91,11 @@ GET /api/system/status
 
 Purpose:
 Retrieve the current system status.
+
+Authentication: bearer access token, active tenant; `system:read` for status
+and `system:control` for the currently disabled pause endpoint. Pause/resume
+returns 409 until the product defines whether the shared flag affects outbound
+delivery, follow-ups, and rules automation. No pause state can be changed yet.
 
 ---
 
@@ -104,6 +131,24 @@ GET /api/health
 
 Purpose:
 Check backend availability.
+
+## 8. Audit logs
+
+GET /api/logs
+
+Requires `audit:read` and an active tenant. Supports `from`, `to`, `event`,
+`outcome`, `limit` (1-100), and an opaque keyset `cursor`. The response is
+`{ logs, pagination: { limit, nextCursor } }`; raw metadata, IP address, user
+agent, message bodies, and actor email are not returned.
+
+## 9. Pipeline events
+
+GET /api/events
+
+Requires `pipeline:read` and an active tenant. Streams named `PIPELINE_TRACE`
+events with an event ID and supports replay using `Last-Event-ID`. The stream
+only exposes safe messages and allowlisted metadata; access tokens must remain
+in the Authorization header.
 
 ---
 

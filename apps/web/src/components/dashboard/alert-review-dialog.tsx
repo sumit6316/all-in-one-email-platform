@@ -1,5 +1,5 @@
 import { useState } from "react"
-import { Hand, Loader2, Send, X } from "lucide-react"
+import { CheckCircle2, Hand, Loader2, X } from "lucide-react"
 import { AlertKindBadge } from "@/components/dashboard/alert-kind-badge"
 import { PersonAvatar } from "@/components/common/person-avatar"
 import { Button } from "@/components/ui/button"
@@ -14,6 +14,7 @@ import {
 import { Textarea } from "@/components/ui/textarea"
 import { useDashboard } from "@/hooks/use-dashboard"
 import { formatRelative, formatTime } from "@/lib/format"
+import { API_MODE } from "@/services/api"
 import type { AlertAction, PriorityAlert } from "@/types/dashboard"
 
 interface AlertReviewDialogProps {
@@ -62,10 +63,10 @@ function AlertReviewSession({
     setActionError(null)
 
     try {
-      await resolveAlert(alert.id, action)
+      await resolveAlert(alert.id, action, draft)
       onOpenChange(false)
-    } catch {
-      setActionError("This action could not be completed. Please try again.")
+    } catch (error) {
+      setActionError(error instanceof Error ? error.message : "This action could not be completed.")
     } finally {
       setPendingAction(null)
     }
@@ -164,7 +165,7 @@ function AlertReviewSession({
                   Scout&apos;s draft
                 </h3>
                 <span className="rounded-[4px] bg-muted px-1.5 py-0.5 text-label font-medium text-ink-soft">
-                  Editable
+                  {API_MODE === "backend" ? "Read only" : "Editable"}
                 </span>
               </div>
               <label htmlFor="alert-draft-reply" className="sr-only">
@@ -174,7 +175,7 @@ function AlertReviewSession({
                 id="alert-draft-reply"
                 value={draft}
                 onChange={(event) => setDraft(event.target.value)}
-                disabled={isBusy}
+                disabled={isBusy || API_MODE === "backend"}
                 className="mt-2 min-h-[150px] resize-none border-line bg-paper text-body leading-[1.65] focus-visible:border-clay/50 focus-visible:ring-clay/15"
               />
             </section>
@@ -193,7 +194,9 @@ function AlertReviewSession({
         <div className="shrink-0 border-t border-line bg-paper/60 px-5 py-3.5">
           <div className="flex flex-col gap-2.5 sm:flex-row sm:items-center sm:justify-between">
             <p className="text-meta leading-relaxed text-ink-muted">
-              Simulated action · No email is sent in this preview.
+              {API_MODE === "backend"
+                ? "Approval is unavailable until an immutable draft and approval record are linked to this alert."
+                : "Approval records the reviewed draft only; it does not send an email."}
             </p>
             <div className="flex flex-wrap items-center gap-2">
               <Button
@@ -222,15 +225,15 @@ function AlertReviewSession({
               </Button>
               <Button
                 onClick={() => void runAction("approve")}
-                disabled={isBusy}
+                disabled={isBusy || API_MODE === "backend"}
                 className="h-9 gap-1.5 bg-ink px-3 text-caption text-primary-foreground hover:bg-ink/90"
               >
                 {pendingAction === "approve" ? (
                   <Loader2 className="size-3.5 animate-spin" aria-hidden="true" />
                 ) : (
-                  <Send className="size-3.5" strokeWidth={1.9} aria-hidden="true" />
+                  <CheckCircle2 className="size-3.5" strokeWidth={1.9} aria-hidden="true" />
                 )}
-                Approve &amp; send
+                Approve draft
               </Button>
             </div>
           </div>

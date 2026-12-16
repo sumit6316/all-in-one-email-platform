@@ -4,6 +4,8 @@ import { Button } from "@/components/ui/button"
 import { GlobalSearch } from "@/components/layout/global-search"
 import { NotificationsMenu } from "@/components/layout/notifications-menu"
 import { UserMenu } from "@/components/layout/user-menu"
+import type { UserMenuAccount } from "@/components/layout/user-menu"
+import type { AuthMembership } from "@/types/auth"
 import { getNavItem, type SectionId } from "@/config/navigation"
 import { useDashboard } from "@/hooks/use-dashboard"
 import { cn } from "@/lib/utils"
@@ -13,6 +15,11 @@ interface AppHeaderProps {
   onNavigate: (section: SectionId) => void
   onOpenMenu: () => void
   onOpenPipelineTrace: () => void
+  account?: UserMenuAccount
+  memberships: AuthMembership[]
+  activeTenantId: string | null
+  onSelectTenant: (tenantId: string) => Promise<void>
+  onLogout?: () => void | Promise<void>
 }
 
 export function AppHeader({
@@ -20,6 +27,11 @@ export function AppHeader({
   onNavigate,
   onOpenMenu,
   onOpenPipelineTrace,
+  account,
+  memberships,
+  activeTenantId,
+  onSelectTenant,
+  onLogout,
 }: AppHeaderProps) {
   const [searchOpen, setSearchOpen] = useState(false)
   const [pauseError, setPauseError] = useState<string | null>(null)
@@ -46,8 +58,8 @@ export function AppHeader({
 
     try {
       await setSendingPaused(!isPaused)
-    } catch {
-      setPauseError("Could not update sending state.")
+    } catch (error) {
+      setPauseError(error instanceof Error ? error.message : "Could not update sending state.")
     }
   }
 
@@ -131,7 +143,9 @@ export function AppHeader({
                 disabled={!snapshot || isUpdatingSystem}
                 aria-pressed={isPaused}
                 aria-label={isPaused ? "Resume all sending" : "Pause all sending"}
-                title={pauseError ?? (isPaused ? "Outbound sending is paused" : "Pause all outbound sending")}
+                title={pauseError ?? (isPaused
+                  ? "Resume outbound sending, follow-ups, and automation"
+                  : "Pause outbound sending, follow-ups, and automation")}
                 className={cn(
                   "h-9 gap-1.5 rounded-lg border-line bg-card px-2.5 text-caption font-medium sm:px-3",
                   isPaused
@@ -151,7 +165,11 @@ export function AppHeader({
                 </span>
               </Button>
               <span aria-live="polite" className="sr-only">
-                {pauseError ?? (isPaused ? "Outbound sending is paused." : "Outbound sending is active.")}
+                {snapshot?.system.state === "error"
+                  ? "Agent status is error."
+                  : pauseError ?? (isPaused
+                  ? "Outbound sending, follow-ups, and automation are paused."
+                  : "Outbound sending, follow-ups, and automation are active.")}
               </span>
             </div>
 
@@ -159,7 +177,14 @@ export function AppHeader({
 
             <div className="mx-1 hidden h-5 w-px bg-line sm:block" aria-hidden="true" />
 
-            <UserMenu onNavigate={onNavigate} />
+            <UserMenu
+              onNavigate={onNavigate}
+              account={account}
+              memberships={memberships}
+              activeTenantId={activeTenantId}
+              onSelectTenant={onSelectTenant}
+              onLogout={onLogout}
+            />
           </div>
         </div>
       </header>
