@@ -19,6 +19,7 @@ export class PipelineEventController {
     if (!tenantId) throw new HttpError(403, "Select an active tenant.");
     const header = request.get("last-event-id");
     const initialCursor = await this.service.cursor(tenantId, header);
+    const initialEvents = await this.service.initial(tenantId, initialCursor);
 
     response.status(200);
     response.set({
@@ -49,14 +50,7 @@ export class PipelineEventController {
     }, HEARTBEAT_INTERVAL_MS);
     response.on("close", cleanup);
 
-    try {
-      writeEvents(await this.service.initial(tenantId, cursor));
-    } catch (error) {
-      cleanup();
-      response.end();
-      request.log.error({ err: error }, "Pipeline event stream initialization failed");
-      return;
-    }
+    writeEvents(initialEvents);
 
     const poll = async () => {
       if (stopped || response.writableEnded) return;

@@ -112,6 +112,10 @@ interface LockedRow {
   id: string;
 }
 
+const DAILY_GMAIL_SEND_LIMIT = 10;
+const KOLKATA_OFFSET_MS = 5.5 * 60 * 60 * 1000;
+const DAY_MS = 24 * 60 * 60 * 1000;
+
 const intentCategories: readonly IntentCategory[] = [
   "interested",
   "meeting_request",
@@ -680,6 +684,38 @@ export class PrismaOutboundEmailRepository implements OutboundRepository {
       if (!message) return { kind: "notFound" };
       const gate = await finalEligibility(transaction, actor, message, now);
       if (gate) return gate;
+
+      const dailyLockKey = `outbound-daily:${actor.tenantId}:${message.emailAccountId}`;
+      await transaction.$executeRaw`
+        SELECT pg_advisory_xact_lock(hashtextextended(${dailyLockKey}, 0))
+      `;
+      const dayStart = new Date(
+        Math.floor((now.getTime() + KOLKATA_OFFSET_MS) / DAY_MS) * DAY_MS - KOLKATA_OFFSET_MS,
+      );
+      const dayEnd = new Date(dayStart.getTime() + DAY_MS);
+      const dailyCount = await transaction.outboundMessage.count({
+        where: {
+          tenantId: actor.tenantId,
+          emailAccountId: message.emailAccountId,
+          OR: [
+            {
+              status: { in: ["provider_submitted", "delivered"] },
+              submittedAt: { gte: dayStart, lt: dayEnd },
+            },
+            { status: { in: ["sending", "submission_unknown"] } },
+          ],
+        },
+      });
+      if (dailyCount >= DAILY_GMAIL_SEND_LIMIT) {
+        return recordGateBlock(
+          transaction,
+          actor,
+          message,
+          "The daily limit of 10 sends for this Gmail account has been reached (Asia/Kolkata).",
+          "daily_send_limit",
+          now,
+        );
+      }
 
       await transaction.outboundMessage.update({
         where: { tenantId_id: { tenantId: actor.tenantId, id: message.id } },

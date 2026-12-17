@@ -5,7 +5,7 @@ import type {
   DashboardLoadState,
   DashboardSnapshot,
 } from "@/types/dashboard"
-import type { AgentRules, AuditLogEntry, Conversation, Lead, LeadImportRow, LeadImportSummary, PipelineTraceEvent, PriorityAlert as RelayPriorityAlert, SimulateInboundPayload } from "@/types/relay"
+import type { AgentRules, AuditLogEntry, Conversation, EmailMessage, Lead, LeadImportRow, LeadImportSummary, PipelineTraceEvent, PriorityAlert as RelayPriorityAlert, SimulateInboundPayload } from "@/types/relay"
 import type { PipelineConnectionStatus, SimulateInboundResult, SubmitAlertActionInput, SubmitAlertActionResult } from "@/services/api"
 
 export interface DashboardContextValue {
@@ -18,6 +18,7 @@ export interface DashboardContextValue {
   resolvingAlertId: string | null
   pendingAlertCount: number
   conversations: Conversation[]
+  recentInbound: EmailMessage[]
   relayAlerts: RelayPriorityAlert[]
   leads: Lead[]
   agentRules: AgentRules | null

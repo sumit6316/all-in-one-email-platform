@@ -22,6 +22,22 @@ export function createAiWorkflowRouter(
   const router = Router();
   router.use(authenticate(authService));
   router.use(resolveTenantContext(authService));
+  router.get(
+    "/messages/:messageId/last-failure",
+    authorize("ai:intelligence:read"),
+    async (request: Request, response: Response, next: NextFunction) => {
+      try {
+        const parsedId = messageIdSchema.safeParse(request.params.messageId);
+        if (!parsedId.success) throw new HttpError(400, "Invalid inbound message ID.");
+        const tenant = request.tenantContext;
+        if (!tenant) throw new HttpError(403, "Select an active tenant.");
+        response.setHeader("Cache-Control", "no-store");
+        response.status(200).json({ failure: await workflow.lastFailure(tenant.tenantId, parsedId.data) });
+      } catch (error) {
+        next(error);
+      }
+    },
+  );
   router.post(
     "/messages/:messageId/retry",
     authorize(
@@ -45,7 +61,7 @@ export function createAiWorkflowRouter(
           membershipId: tenant.membershipId,
           userId: auth.userId,
         };
-        workflow.schedule(actor, parsedId.data);
+        workflow.schedule(actor, parsedId.data, true);
         response.status(202).json({
           status: "scheduled",
           messageId: parsedId.data,

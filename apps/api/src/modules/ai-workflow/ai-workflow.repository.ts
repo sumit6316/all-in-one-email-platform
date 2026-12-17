@@ -47,6 +47,34 @@ export class PrismaWorkflowFailureRepository implements WorkflowFailureRepositor
     this.prisma = prisma;
   }
 
+  async lastFailure(tenantId: string, messageId: string) {
+    const execution = await this.prisma.aiExecution.findFirst({
+      where: {
+        tenantId,
+        emailMessageId: messageId,
+        model: "ai-email-workflow",
+        status: "failed",
+      },
+      orderBy: [{ createdAt: "desc" }, { id: "desc" }],
+      select: {
+        safeErrorCode: true,
+        createdAt: true,
+        pipelineEvents: {
+          where: { step: { in: ["workflow.intelligence.failed", "workflow.drafting.failed", "workflow.approval.failed"] } },
+          select: { step: true },
+          take: 1,
+        },
+      },
+    });
+    const step = execution?.pipelineEvents[0]?.step;
+    const stage: WorkflowStage | null = step === "workflow.intelligence.failed" ? "intelligence"
+      : step === "workflow.drafting.failed" ? "drafting"
+        : step === "workflow.approval.failed" ? "approval" : null;
+    return execution && stage
+      ? { stage, safeErrorCode: execution.safeErrorCode, occurredAt: execution.createdAt }
+      : null;
+  }
+
   async hasWorkflowPermissions(actor: WorkflowActor): Promise<boolean> {
     const rows = await this.prisma.$queryRaw<Array<{
       roleTenantId: string | null;

@@ -54,14 +54,20 @@ const workflowPermissions = [
   "ai:replies:submit",
 ] as const;
 
+class NoRelevantKnowledgeError extends Error {}
+
 export function hasWorkflowPermissions(permissions: string[]): boolean {
   return workflowPermissions.every((permission) => permissions.includes(permission));
 }
 
 function safeErrorCode(
   error: unknown,
-): GeminiProviderErrorCode | `http_${number}` | "workflow_processing_failed" {
+): GeminiProviderErrorCode | `http_${number}` | "workflow_processing_failed" | "no_relevant_context" | "embedding_provider_not_configured" {
+  if (error instanceof NoRelevantKnowledgeError) return "no_relevant_context";
   if (error instanceof GeminiProviderError) return error.code;
+  if (error instanceof HttpError && error.message === "Embedding provider is not configured.") {
+    return "embedding_provider_not_configured";
+  }
   if (error instanceof HttpError) return `http_${error.statusCode}`;
   return "workflow_processing_failed";
 }
@@ -84,9 +90,9 @@ export class AiEmailWorkflowOrchestrator implements AiWorkflowPort {
     this.failures = failures;
   }
 
-  schedule(actor: WorkflowActor, messageId: string): void {
+  schedule(actor: WorkflowActor, messageId: string, explicitReanalysis = false): void {
     setImmediate(() => {
-      void this.run(actor, messageId).catch((error: unknown) => {
+      void this.run(actor, messageId, explicitReanalysis).catch((error: unknown) => {
         logger.error(
           {
             messageId,
@@ -96,6 +102,10 @@ export class AiEmailWorkflowOrchestrator implements AiWorkflowPort {
         );
       });
     });
+  }
+
+  lastFailure(tenantId: string, messageId: string) {
+    return this.failures.lastFailure(tenantId, messageId);
   }
 
   async run(
@@ -132,11 +142,10 @@ export class AiEmailWorkflowOrchestrator implements AiWorkflowPort {
         { tone: "professional" },
         explicitReanalysis,
       );
-      if (
-        draftResult.status === "processing" ||
-        draftResult.status === "no_relevant_context" ||
-        !draftResult.draft
-      ) {
+      if (draftResult.status === "no_relevant_context") {
+        throw new NoRelevantKnowledgeError();
+      }
+      if (draftResult.status === "processing" || !draftResult.draft) {
         return;
       }
 

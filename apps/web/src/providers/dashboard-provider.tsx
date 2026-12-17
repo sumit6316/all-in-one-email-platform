@@ -15,6 +15,7 @@ import {
   getAuditLogs,
   getConversations,
   getMetrics,
+  getRecentInbound,
   getLeads,
   getPipelineConnectionStatus,
   importLeads as importLeadsApi,
@@ -36,7 +37,7 @@ import type {
   PriorityAlert as DashboardPriorityAlert,
   ActivityEvent,
 } from "@/types/dashboard"
-import type { AgentRules, AnalyticsMetricsResponse, AuditLogEntry, Conversation, Lead, LeadImportRow, PipelineTraceEvent, PriorityAlert as RelayPriorityAlert, SimulateInboundPayload } from "@/types/relay"
+import type { AgentRules, AnalyticsMetricsResponse, AuditLogEntry, Conversation, EmailMessage, Lead, LeadImportRow, PipelineTraceEvent, PriorityAlert as RelayPriorityAlert, SimulateInboundPayload } from "@/types/relay"
 import type { PipelineConnectionStatus, SubmitAlertActionInput } from "@/services/api"
 
 interface DashboardProviderProps {
@@ -213,6 +214,7 @@ export function DashboardProvider({ children }: DashboardProviderProps) {
   const [overrideState, setOverrideState] = useState<FetchableState | null>(null)
   const [snapshot, setSnapshot] = useState<DashboardSnapshot | null>(null)
   const [conversations, setConversations] = useState<Conversation[]>([])
+  const [recentInbound, setRecentInbound] = useState<EmailMessage[]>([])
   const [backendAlerts, setBackendAlerts] = useState<RelayPriorityAlert[] | null>(null)
   const [loadState, setLoadState] = useState<DashboardLoadState>("loading")
   const [errorMessage, setErrorMessage] = useState<string | null>(null)
@@ -239,7 +241,7 @@ export function DashboardProvider({ children }: DashboardProviderProps) {
       setErrorMessage(null)
 
       try {
-        const [data, conversationData, leadsData, rulesData, logsData, alertsData, systemStatus, metricsData] = await Promise.all([
+        const [data, conversationData, leadsData, rulesData, logsData, alertsData, systemStatus, metricsData, inboundData] = await Promise.all([
           fetchDashboardSnapshot(state),
           getConversations(),
           getLeads().catch(() => [] as Lead[]),
@@ -248,10 +250,12 @@ export function DashboardProvider({ children }: DashboardProviderProps) {
           API_MODE === "backend" ? getAlerts() : Promise.resolve(null),
           API_MODE === "backend" ? getAgentStatus() : Promise.resolve(null),
           API_MODE === "backend" ? getMetrics() : Promise.resolve(null),
+          getRecentInbound(),
         ])
         if (currentRequest !== requestId.current) return
 
         setConversations(conversationData)
+        setRecentInbound(inboundData)
         setBackendAlerts(alertsData)
         setLeads(leadsData)
         setAgentRules(rulesData)
@@ -296,8 +300,8 @@ export function DashboardProvider({ children }: DashboardProviderProps) {
         )
         if (mode === "initial") {
           setSnapshot(null)
-          setLoadState("error")
         }
+        setLoadState((current) => mode === "initial" || current === "loading" ? "error" : current)
       } finally {
         if (currentRequest === requestId.current) {
           setIsRefreshing(false)
@@ -347,6 +351,12 @@ export function DashboardProvider({ children }: DashboardProviderProps) {
 
     void load(state, "refresh")
   }, [demoState, load, overrideState])
+
+  useEffect(() => {
+    if (API_MODE !== "backend" || pipelineEvents.length === 0) return
+    const timer = window.setTimeout(refresh, 1000)
+    return () => window.clearTimeout(timer)
+  }, [pipelineEvents, refresh])
 
   const retry = useCallback(() => {
     if (demoState === "error" && overrideState === null) {
@@ -619,7 +629,9 @@ export function DashboardProvider({ children }: DashboardProviderProps) {
     [backendAlerts, conversations],
   )
 
-  const pendingAlertCount = conversations.filter((c) => c.reviewStatus === "needs_review").length
+  const pendingAlertCount = API_MODE === "backend"
+    ? (backendAlerts ?? []).filter((alert) => alert.status === "needs_review").length
+    : conversations.filter((c) => c.reviewStatus === "needs_review").length
 
   const value = useMemo(
     () => ({
@@ -632,6 +644,7 @@ export function DashboardProvider({ children }: DashboardProviderProps) {
       resolvingAlertId,
       pendingAlertCount,
       conversations,
+      recentInbound,
       relayAlerts,
       leads,
       agentRules,
@@ -663,6 +676,7 @@ export function DashboardProvider({ children }: DashboardProviderProps) {
       resolvingAlertId,
       pendingAlertCount,
       conversations,
+      recentInbound,
       relayAlerts,
       leads,
       agentRules,

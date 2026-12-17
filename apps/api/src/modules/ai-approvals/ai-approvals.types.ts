@@ -86,5 +86,6 @@ export interface ApprovalRepository {
     status: ApprovalRequestStatus | undefined,
     page: number,
     limit: number,
+    conversationId?: string,
   ): Promise<{ approvals: ApprovalRecord[]; total: number }>;
 }

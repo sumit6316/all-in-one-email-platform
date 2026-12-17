@@ -1,4 +1,5 @@
 import { Prisma, type PrismaClient } from "../generated/prisma/client.ts";
+import { OWNER_PERMISSIONS } from "./owner-permissions.ts";
 import type {
   AuthUserRecord,
   MembershipRecord,
@@ -160,7 +161,7 @@ export class PrismaAuthRepository implements AuthRepository {
           tenantId: tenant.id,
           name: "owner",
           systemRole: false,
-          permissions: [],
+          permissions: [...OWNER_PERMISSIONS],
         },
       });
 

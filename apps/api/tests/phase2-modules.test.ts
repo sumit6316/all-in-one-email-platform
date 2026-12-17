@@ -410,6 +410,25 @@ test("authenticated pipeline stream emits named events with replay IDs", async (
   });
 });
 
+test("pipeline stream reports initialization errors before opening the stream", async () => {
+  const repository: PipelineEventRepository = {
+    getCursor: async () => null,
+    listAfter: async () => [],
+    listRecent: async () => { throw new Error("database unavailable"); },
+  };
+  const app = express();
+  app.use(createPipelineEventRouter(auth(["pipeline:read"]), repository));
+  app.use(testErrorHandler);
+  const token = await createAccessToken(USER_ID, SESSION_ID, TENANT_A);
+  await withServer(app, async (baseUrl) => {
+    const response = await fetch(`${baseUrl}/`, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    assert.equal(response.status, 500);
+    assert.doesNotMatch(response.headers.get("content-type") ?? "", /text\/event-stream/);
+  });
+});
+
 test("development simulator uses the one connected account from tenant context and rejects ambiguous selection", async () => {
   let activeTenant = "";
   let activeAccount = "";

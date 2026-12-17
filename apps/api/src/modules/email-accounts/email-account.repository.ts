@@ -66,6 +66,7 @@ export interface EmailAccountRepository {
     cursor: string | null,
     syncedAt: Date,
   ): Promise<boolean>;
+  saveSyncTimestamp(tenantId: string, accountId: string, syncedAt: Date): Promise<boolean>;
   markAccountReauthorizationRequired(tenantId: string, accountId: string): Promise<void>;
 }
 
@@ -344,6 +345,14 @@ export class PrismaEmailAccountRepository implements EmailAccountRepository {
     const result = await this.prisma.emailAccount.updateMany({
       where: { id: accountId, tenantId, provider: "gmail", status: "connected" },
       data: { syncCursor: cursor, lastSyncedAt: syncedAt },
+    });
+    return result.count === 1;
+  }
+
+  async saveSyncTimestamp(tenantId: string, accountId: string, syncedAt: Date): Promise<boolean> {
+    const result = await this.prisma.emailAccount.updateMany({
+      where: { id: accountId, tenantId, provider: "gmail", status: "connected" },
+      data: { lastSyncedAt: syncedAt },
     });
     return result.count === 1;
   }

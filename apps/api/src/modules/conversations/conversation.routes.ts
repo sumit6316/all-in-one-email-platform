@@ -28,6 +28,7 @@ export function createConversationRouter(
   router.use(resolveTenantContext(authService));
 
   router.get("/", requirePermission("conversations:read"), controller.list);
+  router.get("/recent-inbound", requirePermission("conversations:read"), controller.recentInbound);
   router.get(
     "/:conversationId/messages",
     requirePermission("conversations:read"),

@@ -687,10 +687,12 @@ export class PrismaApprovalRepository implements ApprovalRepository {
     status: Parameters<ApprovalRepository["list"]>[1],
     page: number,
     limit: number,
+    conversationId?: string,
   ): Promise<{ approvals: ApprovalRecord[]; total: number }> {
     const where: Prisma.ApprovalRequestWhereInput = {
       tenantId,
       ...(status ? { status } : { status: "pending" }),
+      ...(conversationId ? { conversationId } : {}),
     };
     const [approvals, total] = await this.prisma.$transaction([
       this.prisma.approvalRequest.findMany({

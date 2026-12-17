@@ -57,7 +57,6 @@ export const navigationGroups: NavGroup[] = [
         label: "Conversations",
         icon: MessagesSquare,
         description: "Every reply thread Scout is handling, in one place.",
-        badge: 12,
       },
       {
         id: "leads",

@@ -6,6 +6,7 @@ import { getConfiguredPermissions } from "../../auth/permissions.ts";
 import type { WorkflowActor } from "../ai-workflow/ai-workflow.types.ts";
 import {
   emailAccountIdSchema,
+  gmailSyncOptionsSchema,
   googleOAuthCallbackSchema,
 } from "./email-account.validation.ts";
 
@@ -138,11 +139,19 @@ export class EmailAccountController {
   ): Promise<void> => {
     try {
       response.setHeader("Cache-Control", "no-store");
+      const raw: unknown = request.body;
+      const emptyBody = raw === undefined || raw === null ||
+        (typeof raw === "object" && !Array.isArray(raw) && Object.keys(raw).length === 0);
+      const parsed = gmailSyncOptionsSchema.safeParse(emptyBody ? { mode: "default" } : raw);
+      if (!parsed.success) {
+        throw new HttpError(400, parsed.error.issues[0]?.message ?? "Invalid sync options.");
+      }
       response.status(200).json(
         await this.service.sync(
           getTenantId(request),
           getAccountId(request),
           getWorkflowSyncContext(request),
+          parsed.data,
         ),
       );
     } catch (error) {

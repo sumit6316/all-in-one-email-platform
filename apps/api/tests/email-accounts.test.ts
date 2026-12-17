@@ -354,6 +354,10 @@ class MemoryEmailAccountRepository implements EmailAccountRepository {
     return true;
   }
 
+  async saveSyncTimestamp(): Promise<boolean> {
+    return true;
+  }
+
   async markAccountReauthorizationRequired(
     tenantId: string,
     accountId: string,
@@ -583,14 +587,16 @@ test("Gmail account creation, tenant isolation, and disconnect keep tokens priva
   const repository = new MemoryEmailAccountRepository();
   const encryption = fixture.encryption;
   const oauth = fixture.oauth;
-  const gmailClient = new GmailClient(async () =>
-    jsonResponse({
+  const gmailPaths: string[] = [];
+  const gmailClient = new GmailClient(async (input) => {
+    gmailPaths.push(new URL(String(input)).pathname);
+    return jsonResponse({
       emailAddress: "person@gmail.com",
       messagesTotal: 0,
       threadsTotal: 0,
       historyId: "1",
-    }),
-  );
+    });
+  });
   const tokenRefresh = new TokenRefreshService(repository, encryption, oauth);
   const service = new EmailAccountService(
     repository,
@@ -608,6 +614,10 @@ test("Gmail account creation, tenant isolation, and disconnect keep tokens priva
   assert.equal(account.email, "person@gmail.com");
   assert.equal(account.status, "connected");
   assert.equal("oauthCredentialsCiphertext" in account, false);
+  assert.deepEqual(gmailPaths, ["/gmail/v1/users/me/profile"]);
+  await service.list(TENANT_ID);
+  await service.get(TENANT_ID, account.id);
+  assert.deepEqual(gmailPaths, ["/gmail/v1/users/me/profile"]);
   const stored = await repository.get(TENANT_ID, account.id);
   assert.ok(stored?.oauthCredentialsCiphertext);
   assert.equal(await repository.get("90000000-0000-4000-8000-000000000099", account.id), null);
@@ -893,5 +903,235 @@ test("request logging omits OAuth callback query parameters", async () => {
   assert.equal(
     requestUrlForLogging("/api/email-accounts/google/callback?code=secret&state=secret"),
     "/api/email-accounts/google/callback",
+  );
+});
+
+test("app creation and idle scheduled workers do not fetch Gmail messages", async (t) => {
+  const list = t.mock.method(GmailClient.prototype, "listMessages");
+  const get = t.mock.method(GmailClient.prototype, "getMessage");
+  const thread = t.mock.method(GmailClient.prototype, "getThread");
+  const { createApp } = await import("../src/app.ts");
+  const { FollowUpWorker } = await import("../src/modules/follow-ups/follow-up.worker.ts");
+  const { RulesExecutionWorker } = await import("../src/modules/rules/rules.execution.worker.ts");
+  const { RulesExecutionService } = await import("../src/modules/rules/rules.execution.service.ts");
+
+  createApp();
+  const followUps = new FollowUpWorker({
+    async sweepInvalidPending() { return 0; },
+    async syncApprovals() { return 0; },
+    async claimDraftJob() { return null; },
+    async claimSendJob() { return null; },
+  } as never, {} as never, {} as never, {} as never);
+  const rules = new RulesExecutionWorker(
+    new RulesExecutionService({ async claimNextEvent() { return null; } } as never),
+  );
+  followUps.start();
+  rules.start();
+  await Promise.all([followUps.stop(), rules.stop()]);
+  assert.equal(list.mock.callCount(), 0);
+  assert.equal(get.mock.callCount(), 0);
+  assert.equal(thread.mock.callCount(), 0);
+});
+
+type SelectedFixtureOptions = {
+  pages: { id: string; threadId: string }[][];
+  failThreads?: string[];
+  duplicateIds?: string[];
+  timestamps?: Record<string, string>;
+  workflow?: boolean;
+};
+
+async function createSelectedSyncFixture(options: SelectedFixtureOptions) {
+  const repository = new MemoryEmailAccountRepository();
+  const accountId = randomUUID();
+  repository.accounts.set(accountId, {
+    id: accountId,
+    tenantId: TENANT_ID,
+    email: "person@gmail.com",
+    displayName: null,
+    provider: "gmail",
+    googleAccountType: "consumer",
+    status: "connected",
+    externalAccountId: "google-subject-1",
+    oauthCredentialsCiphertext: null,
+    oauthCredentialKeyVersion: null,
+    oauthTokenExpiresAt: null,
+    oauthRefreshLeaseId: null,
+    oauthRefreshLeaseUntil: null,
+    syncCursor: "keep-cursor",
+    lastSyncedAt: null,
+    createdAt: new Date(),
+    updatedAt: new Date(),
+  });
+  const listCalls: { query?: string; maxResults?: number; pageToken?: string }[] = [];
+  const processed: string[] = [];
+  const fetchedIds: string[] = [];
+  const scheduled: string[] = [];
+  const saved: unknown[][] = [];
+  repository.saveSyncTimestamp = async (...args: unknown[]) => {
+    saved.push(args);
+    return true;
+  };
+  const messageService = {
+    async listMessages(_token: string, listOptions: { query?: string; maxResults?: number; pageToken?: string }) {
+      listCalls.push(listOptions);
+      const index = listOptions.pageToken ? Number(listOptions.pageToken) : 0;
+      const messages = (options.pages[index] ?? []).slice(0, listOptions.maxResults);
+      return {
+        messages,
+        nextPageToken: index + 1 < options.pages.length ? String(index + 1) : null,
+        resultSizeEstimate: messages.length,
+      };
+    },
+    async getMessage(_token: string, id: string) {
+      fetchedIds.push(id);
+      const message = options.pages.flat().find((item) => item.id === id);
+      assert.ok(message);
+      if (options.failThreads?.includes(message.threadId)) throw new HttpError(503, "down");
+      return {
+        ...message,
+        internalDate: options.timestamps?.[id] ?? "1700000000000",
+        payload: { headers: [{ name: "From", value: "lead@example.com" }, { name: "To", value: "person@gmail.com" }] },
+      };
+    },
+  };
+  const processor: InboundEmailProcessor = {
+    async processThread(_context, messages) {
+      const ids = (messages as { providerMessageId: string }[]).map((message) => message.providerMessageId);
+      const duplicates = ids.filter((id) => options.duplicateIds?.includes(id)).length;
+      processed.push(...ids);
+      return {
+        createdCount: ids.length - duplicates,
+        duplicateCount: duplicates,
+        conversationId: null,
+        newLatestInboundMessageId: ids.find((id) => !options.duplicateIds?.includes(id)) ?? null,
+      };
+    },
+  };
+  const service = new EmailAccountService(
+    repository,
+    {} as never,
+    {} as never,
+    { getProfile: async () => ({ emailAddress: "person@gmail.com" }) } as never,
+    messageService as never,
+    { getAccessToken: async () => "token" } as never,
+    processor,
+    options.workflow ? {
+      schedule(_actor, messageId) { scheduled.push(messageId); },
+      async lastFailure() { return null; },
+    } : undefined,
+  );
+  return { service, accountId, listCalls, processed, fetchedIds, saved, scheduled };
+}
+
+test("mailbox reads do not import or schedule AI; manual sync schedules only new messages", async () => {
+  const fixture = await createSelectedSyncFixture({
+    pages: [[{ id: "new", threadId: "new-thread" }, { id: "duplicate", threadId: "old-thread" }]],
+    duplicateIds: ["duplicate"],
+    workflow: true,
+  });
+  await fixture.service.list(TENANT_ID);
+  await fixture.service.get(TENANT_ID, fixture.accountId);
+  assert.deepEqual([fixture.listCalls, fixture.fetchedIds, fixture.processed, fixture.scheduled], [[], [], [], []]);
+
+  const result = await fixture.service.sync(TENANT_ID, fixture.accountId, {
+    actor: { actorType: "user", tenantId: TENANT_ID, membershipId: randomUUID(), userId: USER_ID },
+    permissions: ["ai:intelligence:run", "ai:replies:create", "ai:replies:submit"],
+  }, { mode: "latest", limit: 5 });
+  assert.equal(result.imported, 1);
+  assert.equal(result.skipped, 1);
+  assert.deepEqual(fixture.fetchedIds, ["new", "duplicate"]);
+  assert.deepEqual(fixture.scheduled, ["new"]);
+});
+
+test("latest mode pages newest first, stops at the limit, and imports only selected messages", async () => {
+  const fixture = await createSelectedSyncFixture({
+    pages: [
+      [{ id: "m1", threadId: "t1" }, { id: "m2", threadId: "t2" }],
+      [{ id: "m3", threadId: "t3" }, { id: "m4", threadId: "t4" }],
+    ],
+  });
+  const result = await fixture.service.sync(TENANT_ID, fixture.accountId, undefined, { mode: "latest", limit: 3 });
+  assert.deepEqual(fixture.processed, ["m1", "m2", "m3"]);
+  assert.deepEqual(fixture.fetchedIds, ["m1", "m2", "m3"]);
+  assert.equal(fixture.listCalls.length, 2);
+  assert.equal(fixture.listCalls[0]?.query, "in:inbox");
+  assert.deepEqual(
+    { fetched: result.fetched, imported: result.imported, skipped: result.skipped, failed: result.failed },
+    { fetched: 3, imported: 3, skipped: 0, failed: 0 },
+  );
+  assert.equal(fixture.saved.length, 1);
+  assert.ok(fixture.saved[0]?.[2] instanceof Date);
+});
+
+test("date range mode builds an inclusive UTC inbox query and filters message timestamps", async () => {
+  const fixture = await createSelectedSyncFixture({
+    pages: [[
+      { id: "inside", threadId: "t1" },
+      { id: "outside", threadId: "t1" },
+    ]],
+    timestamps: {
+      inside: String(Date.UTC(2026, 0, 2, 23, 59, 59, 999)),
+      outside: String(Date.UTC(2026, 0, 3)),
+    },
+  });
+  const result = await fixture.service.sync(TENANT_ID, fixture.accountId, undefined, {
+    mode: "dateRange",
+    from: "2026-01-01",
+    to: "2026-01-02",
+  });
+  assert.equal(
+    fixture.listCalls[0]?.query,
+    `in:inbox after:${Date.UTC(2026, 0, 1) / 1000 - 1} before:${Date.UTC(2026, 0, 3) / 1000}`,
+  );
+  assert.deepEqual(fixture.processed, ["inside"]);
+  assert.deepEqual([result.fetched, result.imported, result.skipped, result.failed], [2, 1, 1, 0]);
+  assert.equal(result.messagesProcessed, 1);
+});
+
+test("sync reports duplicates as skipped and empty inboxes without failure", async () => {
+  const duplicate = await createSelectedSyncFixture({
+    pages: [[{ id: "m1", threadId: "t1" }, { id: "m2", threadId: "t2" }]],
+    duplicateIds: ["m1"],
+  });
+  const result = await duplicate.service.sync(TENANT_ID, duplicate.accountId, undefined, { mode: "latest", limit: 5 });
+  assert.equal(result.imported, 1);
+  assert.equal(result.skipped, 1);
+
+  const empty = await createSelectedSyncFixture({ pages: [[]] });
+  const emptyResult = await empty.service.sync(TENANT_ID, empty.accountId, undefined, { mode: "latest", limit: 5 });
+  assert.equal(emptyResult.fetched, 0);
+  assert.equal(emptyResult.failed, 0);
+});
+
+test("partial failures are counted and do not advance lastSyncedAt", async () => {
+  const fixture = await createSelectedSyncFixture({
+    pages: [[{ id: "m1", threadId: "t1" }, { id: "m2", threadId: "t2" }]],
+    failThreads: ["t2"],
+  });
+  const result = await fixture.service.sync(TENANT_ID, fixture.accountId, undefined, { mode: "latest", limit: 5 });
+  assert.equal(result.imported, 1);
+  assert.equal(result.failed, 1);
+  assert.equal(fixture.saved.length, 0);
+});
+
+test("sync option validation rejects bad dates and limits", async () => {
+  const { gmailSyncOptionsSchema } = await import("../src/modules/email-accounts/email-account.validation.ts");
+  const bad: unknown[] = [
+    { mode: "latest", limit: 101 },
+    { mode: "latest", limit: 0 },
+    { mode: "latest", limit: 2.5 },
+    { mode: "dateRange", from: "2026-02-02", to: "2026-02-01" },
+    { mode: "dateRange", from: "2026-02-30", to: "2026-03-01" },
+    { mode: "dateRange", from: "not-a-date", to: "2026-03-01" },
+    { mode: "dateRange", from: "9999-99-99", to: "2026-03-01" },
+    { mode: "dateRange", from: "2026-02-01" },
+    { mode: "other" },
+  ];
+  for (const input of bad) assert.equal(gmailSyncOptionsSchema.safeParse(input).success, false);
+  assert.equal(gmailSyncOptionsSchema.safeParse({ mode: "latest", limit: 100 }).success, true);
+  assert.equal(
+    gmailSyncOptionsSchema.safeParse({ mode: "dateRange", from: "2026-02-01", to: "2026-02-01" }).success,
+    true,
   );
 });

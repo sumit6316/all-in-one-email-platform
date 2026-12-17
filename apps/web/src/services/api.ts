@@ -18,6 +18,7 @@ import type {
   AlertActionType,
   AuditLogEntry,
   Conversation,
+  EmailMessage,
   GlobalPauseState,
   IntentRule,
   Lead,
@@ -33,7 +34,7 @@ import type {
   SimulateInboundPayload,
 } from "@/types/relay"
 import type { AgentRunState } from "@/types/dashboard"
-import type { EmailAccount, GmailSyncSummary } from "@/types/email-account"
+import type { EmailAccount, GmailSyncRequest, GmailSyncSummary } from "@/types/email-account"
 import type { KnowledgeCategory, KnowledgeSource, KnowledgeSourcesPage } from "@/types/knowledge"
 import { createMockConversations, toPriorityAlert } from "@/services/mock/conversations-data"
 import { getAccessToken } from "@/services/auth-session"
@@ -505,10 +506,27 @@ export async function getConversations(): Promise<Conversation[]> {
     return cloneConversations(mockConversations)
   }
 
-  // EXPECTED backend: GET /api/conversations (contract not confirmed)
-  const data = await request<{ conversations?: Conversation[] } | Conversation[]>("/api/conversations")
-  if (Array.isArray(data)) return data
-  return Array.isArray(data.conversations) ? data.conversations : []
+  const first = await request<{ conversations: Conversation[]; pagination: { totalPages: number } }>(
+    "/api/conversations?limit=100",
+  )
+  const conversations = [...first.conversations]
+  for (let page = 2; page <= first.pagination.totalPages; page += 1) {
+    const result = await request<{ conversations: Conversation[] }>(`/api/conversations?limit=100&page=${page}`)
+    conversations.push(...result.conversations)
+  }
+  return conversations
+}
+
+export async function getRecentInbound(): Promise<EmailMessage[]> {
+  if (API_MODE === "mock") {
+    return cloneConversations(mockConversations)
+      .flatMap((conversation) => conversation.messages)
+      .filter((message) => message.direction === "inbound")
+      .sort((a, b) => Date.parse(b.sentAt) - Date.parse(a.sentAt))
+      .slice(0, 25)
+  }
+  const result = await request<{ messages: EmailMessage[] }>("/api/conversations/recent-inbound")
+  return result.messages
 }
 
 /** EXPECTED backend: GET /api/alerts */
@@ -645,8 +663,12 @@ export async function getLeads(): Promise<Lead[]> {
     mockLeads = mergeLeadsWithConversations(mockLeads, mockConversations)
     return cloneLeads(mockLeads)
   }
-  const data = await request<{ leads?: Lead[] } | Lead[]>("/api/leads")
-  const leads = Array.isArray(data) ? data : Array.isArray(data.leads) ? data.leads : []
+  const data = await request<{ leads: Lead[]; pagination: { totalPages: number } }>("/api/leads?limit=100")
+  const leads = [...data.leads]
+  for (let page = 2; page <= data.pagination.totalPages; page += 1) {
+    const result = await request<{ leads: Lead[] }>(`/api/leads?limit=100&page=${page}`)
+    leads.push(...result.leads)
+  }
   return leads
 }
 
@@ -879,9 +901,94 @@ export async function getGoogleAuthorizationUrl(): Promise<string> {
   return authorizationUrl.toString()
 }
 
-export async function syncEmailAccount(accountId: string): Promise<GmailSyncSummary> {
+export async function syncEmailAccount(
+  accountId: string,
+  options: GmailSyncRequest,
+): Promise<GmailSyncSummary> {
   return request<GmailSyncSummary>(`/api/email-accounts/${encodeURIComponent(accountId)}/sync`, {
     method: "POST",
+    body: JSON.stringify(options),
+  }, 180_000)
+}
+
+export interface ReplyApproval {
+  id: string
+  conversationId: string
+  outboundMessageId: string
+  status: "pending" | "approved" | "rejected" | "cancelled" | "expired"
+  draft: { subject: string; bodyText: string; sourceMessageId: string | null }
+  outbound: { status: string; recipientEmail: string; accountEmail: string }
+}
+
+export interface EmailAnalysis {
+  emailMessageId: string | null
+  status: "queued" | "running" | "succeeded" | "failed" | "blocked" | "cancelled"
+  safeErrorCode: string | null
+}
+
+export interface WorkflowFailure {
+  stage: "intelligence" | "drafting" | "approval"
+  safeErrorCode: string | null
+  occurredAt: string
+}
+
+export async function getLastWorkflowFailure(messageId: string): Promise<WorkflowFailure | null> {
+  const result = await request<{ failure: WorkflowFailure | null }>(
+    `/api/ai/workflows/messages/${encodeURIComponent(messageId)}/last-failure`,
+  )
+  return result.failure
+}
+
+export async function getConversationAnalyses(conversationId: string): Promise<EmailAnalysis[]> {
+  const result = await request<{ analyses: EmailAnalysis[] }>(
+    `/api/ai/intelligence/conversations/${encodeURIComponent(conversationId)}?limit=20`,
+  )
+  return result.analyses
+}
+
+export async function getConversationMessages(conversationId: string): Promise<EmailMessage[]> {
+  const path = `/api/conversations/${encodeURIComponent(conversationId)}/messages?limit=100`
+  const first = await request<{ messages: EmailMessage[]; pagination: { totalPages: number } }>(path)
+  const messages = [...first.messages]
+  for (let page = 2; page <= first.pagination.totalPages; page += 1) {
+    const result = await request<{ messages: EmailMessage[] }>(`${path}&page=${page}`)
+    messages.push(...result.messages)
+  }
+  return messages
+}
+
+export async function getConversationApprovals(conversationId: string): Promise<ReplyApproval[]> {
+  const query = `conversationId=${encodeURIComponent(conversationId)}&limit=100`
+  const [pending, approved] = await Promise.all([
+    request<{ items: ReplyApproval[] }>(`/api/ai/approvals?${query}&status=pending`),
+    request<{ items: ReplyApproval[] }>(`/api/ai/approvals?${query}&status=approved`),
+  ])
+  return [...pending.items, ...approved.items]
+}
+
+export async function updateReplyApproval(
+  approvalId: string,
+  action: "approve" | "dismiss" | "request-changes",
+  changes?: { subject: string; bodyText: string },
+): Promise<ReplyApproval> {
+  const result = await request<{ approval: ReplyApproval }>(
+    `/api/ai/approvals/${encodeURIComponent(approvalId)}/${action}`,
+    { method: "POST", body: JSON.stringify(changes ?? {}) },
+  )
+  return result.approval
+}
+
+export async function sendApprovedReply(messageId: string, action: "send" | "retry" | "reconcile"): Promise<void> {
+  await request(`/api/outbound/messages/${encodeURIComponent(messageId)}/${action}`, {
+    method: "POST",
+    body: JSON.stringify({}),
+  }, 60_000)
+}
+
+export async function retryEmailWorkflow(messageId: string): Promise<void> {
+  await request(`/api/ai/workflows/messages/${encodeURIComponent(messageId)}/retry`, {
+    method: "POST",
+    body: JSON.stringify({}),
   })
 }
 

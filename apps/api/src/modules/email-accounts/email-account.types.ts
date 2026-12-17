@@ -38,4 +38,8 @@ export interface GmailSyncSummary {
   threadsProcessed: number;
   messagesProcessed: number;
   continuationAvailable: boolean;
+  fetched: number;
+  imported: number;
+  skipped: number;
+  failed: number;
 }

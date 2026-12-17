@@ -80,6 +80,19 @@ export class ConversationController {
     }
   };
 
+  readonly recentInbound = async (
+    request: Request,
+    response: Response,
+    next: NextFunction,
+  ): Promise<void> => {
+    try {
+      const messages = await this.queryService.recentInbound(getContext(request).tenantId);
+      response.status(200).json({ messages });
+    } catch (error) {
+      next(error);
+    }
+  };
+
   readonly getById = async (
     request: Request,
     response: Response,

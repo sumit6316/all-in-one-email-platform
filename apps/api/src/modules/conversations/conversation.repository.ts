@@ -178,6 +178,27 @@ export class PrismaConversationRepository implements ConversationRepository {
     this.prisma = prisma;
   }
 
+  getRecentInbound(tenantId: string): Promise<ConversationMessageRecord[]> {
+    return this.prisma.emailMessage.findMany({
+      where: { tenantId, direction: "inbound", status: "received" },
+      orderBy: [{ createdAt: "desc" }, { id: "desc" }],
+      take: 25,
+      select: {
+        id: true,
+        conversationId: true,
+        direction: true,
+        fromEmailNormalized: true,
+        toEmailNormalized: true,
+        subject: true,
+        bodyText: true,
+        status: true,
+        sentAt: true,
+        receivedAt: true,
+        createdAt: true,
+      },
+    });
+  }
+
   async list(tenantId: string, query: ConversationListQuery) {
     const where: Prisma.ConversationWhereInput = {
       tenantId,

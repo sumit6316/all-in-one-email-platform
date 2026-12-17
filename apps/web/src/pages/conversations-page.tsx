@@ -20,8 +20,20 @@ import { Textarea } from "@/components/ui/textarea"
 import { useDashboard } from "@/hooks/use-dashboard"
 import { formatRelative, formatTime } from "@/lib/format"
 import { cn } from "@/lib/utils"
-import { API_MODE } from "@/services/api"
-import type { Conversation } from "@/types/relay"
+import {
+  API_MODE,
+  getConversationAnalyses,
+  getConversationApprovals,
+  getConversationMessages,
+  getLastWorkflowFailure,
+  retryEmailWorkflow,
+  sendApprovedReply,
+  updateReplyApproval,
+  type EmailAnalysis,
+  type ReplyApproval,
+  type WorkflowFailure,
+} from "@/services/api"
+import type { Conversation, EmailMessage } from "@/types/relay"
 
 type FilterId = "all" | "needs_review" | "urgent" | "taken_over"
 
@@ -86,6 +98,22 @@ export function ConversationsPage({ initialFilter = "all" }: ConversationsPagePr
   const [draft, setDraft] = useState("")
   const [actionError, setActionError] = useState<string | null>(null)
   const [actionNotice, setActionNotice] = useState<string | null>(null)
+  const [workflowData, setWorkflowData] = useState<{
+    conversationId: string
+    revision: number
+    messages: EmailMessage[] | null
+    approvals: ReplyApproval[]
+    analyses: EmailAnalysis[]
+    error: string | null
+  } | null>(null)
+  const [failureData, setFailureData] = useState<{
+    messageId: string
+    revision: number
+    failure: WorkflowFailure | null
+    error: string | null
+  } | null>(null)
+  const [workflowBusy, setWorkflowBusy] = useState(false)
+  const [workflowRevision, setWorkflowRevision] = useState(0)
   const lastSelectedId = useRef<string | null>(null)
 
   const sorted = useMemo(() => sortConversations(conversations), [conversations])
@@ -109,6 +137,35 @@ export function ConversationsPage({ initialFilter = "all" }: ConversationsPagePr
     }
   }, [selected])
 
+  useEffect(() => {
+    if (API_MODE !== "backend" || !selected?.id) return
+    let active = true
+    const conversationId = selected.id
+    void Promise.allSettled([
+      getConversationMessages(conversationId),
+      getConversationApprovals(conversationId),
+      getConversationAnalyses(conversationId),
+    ]).then(([messages, pending, intelligence]) => {
+      if (!active) return
+      if (pending.status === "fulfilled") {
+        const approval = pending.value.find((item) => item.status === "pending") ?? pending.value[0]
+        setDraft(approval?.draft.bodyText ?? "")
+      }
+      const failures = [messages, pending, intelligence]
+        .filter((item) => item.status === "rejected")
+        .map((item) => item.reason instanceof Error ? item.reason.message : "Request failed.")
+      setWorkflowData({
+        conversationId,
+        revision: workflowRevision,
+        messages: messages.status === "fulfilled" ? messages.value : null,
+        approvals: pending.status === "fulfilled" ? pending.value : [],
+        analyses: intelligence.status === "fulfilled" ? intelligence.value : [],
+        error: failures.length ? `Some workflow details could not be loaded: ${failures.join(" ")}` : null,
+      })
+    })
+    return () => { active = false }
+  }, [selected?.id, selected?.updatedAt, workflowRevision])
+
   const selectedAlert = selected ? relayAlerts.find((alert) => alert.conversationId === selected.id) : undefined
   const actionAlertId = selectedAlert?.id ?? (API_MODE === "mock" && selected ? `alert-${selected.id}` : null)
   const isBusy = resolvingAlertId === actionAlertId
@@ -117,6 +174,70 @@ export function ConversationsPage({ initialFilter = "all" }: ConversationsPagePr
     selected && actionAlertId && API_MODE === "mock" && draft.trim() && !isBusy &&
     !selected.humanTakeover && selected.reviewStatus === "needs_review",
   )
+  const currentWorkflow = workflowData && workflowData.conversationId === selected?.id && workflowData.revision === workflowRevision
+    ? workflowData : null
+  const workflowLoading = API_MODE === "backend" && !currentWorkflow
+  const threadMessages = currentWorkflow?.messages ?? null
+  const approvals = currentWorkflow?.approvals ?? []
+  const analyses = currentWorkflow?.analyses ?? []
+  const currentApproval = approvals.find((item) => item.status === "pending") ?? approvals[0]
+  const latestInbound = threadMessages?.filter((message) => message.direction === "inbound")
+    .sort((a, b) => Date.parse(b.sentAt) - Date.parse(a.sentAt))[0]
+  const latestAnalysis = analyses.find((analysis) => analysis.emailMessageId === latestInbound?.id)
+
+  useEffect(() => {
+    if (API_MODE !== "backend" || !latestInbound?.id) return
+    let active = true
+    const messageId = latestInbound.id
+    void getLastWorkflowFailure(messageId)
+      .then((failure) => { if (active) setFailureData({ messageId, revision: workflowRevision, failure, error: null }) })
+      .catch((error: unknown) => {
+        if (active) setFailureData({
+          messageId,
+          revision: workflowRevision,
+          failure: null,
+          error: error instanceof Error ? error.message : "Could not load workflow failures.",
+        })
+      })
+    return () => { active = false }
+  }, [latestInbound?.id, workflowRevision])
+  const currentFailure = failureData && failureData.messageId === latestInbound?.id && failureData.revision === workflowRevision
+    ? failureData : null
+  const lastFailure = currentFailure?.failure
+
+  const runWorkflowAction = async (action: "approve" | "dismiss" | "edit" | "send" | "retry" | "reconcile" | "retry-ai") => {
+    setWorkflowBusy(true)
+    setActionError(null)
+    setActionNotice(null)
+    try {
+      if (action === "retry-ai") {
+        if (!latestInbound) throw new Error("No inbound email is available to retry.")
+        await retryEmailWorkflow(latestInbound.id)
+        setActionNotice("AI processing scheduled. Refresh to check the result.")
+      } else {
+        if (!currentApproval) throw new Error("No approval is available.")
+        if (action === "edit") {
+          await updateReplyApproval(currentApproval.id, "request-changes", {
+            subject: currentApproval.draft.subject,
+            bodyText: draft,
+          })
+          setActionNotice("Edited draft saved as a new version for approval.")
+        } else if (action === "approve" || action === "dismiss") {
+          await updateReplyApproval(currentApproval.id, action)
+          setActionNotice(action === "approve" ? "Draft approved. It has not been sent." : "Draft rejected. No email was sent.")
+        } else {
+          await sendApprovedReply(currentApproval.outboundMessageId, action)
+          setActionNotice(action === "reconcile" ? "Reconciliation checked. See the sending status below." : "Gmail accepted the reply.")
+        }
+      }
+    } catch (error) {
+      setActionError(error instanceof Error ? error.message : "Workflow action failed.")
+    } finally {
+      setWorkflowBusy(false)
+      setWorkflowRevision((value) => value + 1)
+      refresh()
+    }
+  }
 
   const runAction = async (action: "approve" | "edit" | "dismiss" | "takeover") => {
     if (!selected) return
@@ -302,7 +423,7 @@ export function ConversationsPage({ initialFilter = "all" }: ConversationsPagePr
                   </div>
                   <div className="text-right">
                     <p className="font-mono text-meta text-ink-muted">{formatRelative(selected.updatedAt)}</p>
-                    <p className="mt-1 text-meta text-ink-muted">{selected.messages.length} messages</p>
+                    <p className="mt-1 text-meta text-ink-muted">{API_MODE === "backend" && threadMessages ? threadMessages.length : selected.messages.length} messages</p>
                   </div>
                 </div>
 
@@ -331,7 +452,7 @@ export function ConversationsPage({ initialFilter = "all" }: ConversationsPagePr
                     <p className="font-mono text-label uppercase tracking-[0.12em] text-ink-muted">Conversation thread</p>
                   </div>
                   <div className="max-h-[48vh] space-y-3 overflow-y-auto px-5 py-4">
-                    {selected.messages.map((message) => {
+                    {(API_MODE === "backend" ? threadMessages ?? [] : selected.messages).map((message) => {
                       const isLead = message.direction === "inbound"
                       return (
                         <div key={message.id} className={cn("flex", isLead ? "justify-start" : "justify-end")}>
@@ -339,7 +460,7 @@ export function ConversationsPage({ initialFilter = "all" }: ConversationsPagePr
                             <div className="flex items-center gap-2">
                               <span className="inline-flex items-center gap-1 text-meta font-medium text-ink-soft">
                                 {isLead ? <UserRound className="size-3.5" aria-hidden="true" /> : <Send className="size-3.5" aria-hidden="true" />}
-                                {isLead ? selected.leadName : "Relay / Maya"}
+                                {message.fromEmail}
                               </span>
                               <span className="font-mono text-meta text-ink-muted">{formatTime(message.sentAt)}</span>
                             </div>
@@ -356,6 +477,51 @@ export function ConversationsPage({ initialFilter = "all" }: ConversationsPagePr
                     <p className="font-mono text-label uppercase tracking-[0.12em] text-ink-muted">AI review</p>
                   </div>
                   <div className="space-y-4 px-5 py-4">
+                    {API_MODE === "backend" ? (
+                    <div className="space-y-3">
+                      <p className="text-meta text-ink-soft">
+                        {workflowLoading ? "Loading workflow…" : latestAnalysis
+                          ? `AI analysis: ${latestAnalysis.status}${latestAnalysis.safeErrorCode ? ` (${latestAnalysis.safeErrorCode})` : ""}`
+                          : "No AI analysis recorded for the latest inbound email."}
+                      </p>
+                      {lastFailure && <p className="text-meta text-destructive">
+                        Last recorded {lastFailure.stage} failure: {lastFailure.safeErrorCode === "embedding_provider_not_configured"
+                          ? "Embedding provider is not configured."
+                          : lastFailure.safeErrorCode === "no_relevant_context"
+                            ? "No relevant approved knowledge is available."
+                            : lastFailure.safeErrorCode ?? "Workflow failed."}
+                        {" "}({new Date(lastFailure.occurredAt).toLocaleString()})
+                      </p>}
+                      <Button size="sm" variant="outline" disabled={workflowBusy || workflowLoading || !latestInbound} onClick={() => void runWorkflowAction("retry-ai")}>
+                        Retry AI processing
+                      </Button>
+                      {currentApproval ? (
+                        <>
+                          <p className="text-meta text-ink-soft">
+                            Approval: {currentApproval.status}; sending: {currentApproval.outbound.status}. To: {currentApproval.outbound.recipientEmail}
+                          </p>
+                          <p className="text-meta text-ink-soft">Subject: {currentApproval.draft.subject}</p>
+                          <label htmlFor="approval-draft" className="text-meta font-medium text-ink-muted">Suggested reply</label>
+                          <Textarea id="approval-draft" value={draft} onChange={(event) => setDraft(event.target.value)}
+                            disabled={workflowBusy || currentApproval.status !== "pending"}
+                            className="min-h-[220px] border-line bg-paper text-body" />
+                          <div className="flex flex-wrap gap-2">
+                            {currentApproval.status === "pending" && (
+                              <>
+                                <Button size="sm" disabled={workflowBusy || !draft.trim() || draft !== currentApproval.draft.bodyText} onClick={() => void runWorkflowAction("approve")}>Approve</Button>
+                                <Button size="sm" variant="outline" disabled={workflowBusy || !draft.trim() || draft === currentApproval.draft.bodyText} onClick={() => void runWorkflowAction("edit")}>Save edit</Button>
+                                <Button size="sm" variant="outline" disabled={workflowBusy} onClick={() => void runWorkflowAction("dismiss")}>Reject</Button>
+                              </>
+                            )}
+                            {currentApproval.outbound.status === "approved" && <Button size="sm" disabled={workflowBusy} onClick={() => void runWorkflowAction("send")}>Send approved reply</Button>}
+                            {currentApproval.outbound.status === "retry_pending" && <Button size="sm" disabled={workflowBusy} onClick={() => void runWorkflowAction("retry")}>Retry send</Button>}
+                            {(currentApproval.outbound.status === "submission_unknown" || currentApproval.outbound.status === "sending") && <Button size="sm" variant="outline" disabled={workflowBusy} onClick={() => void runWorkflowAction("reconcile")}>Check Gmail submission</Button>}
+                          </div>
+                          <p className="text-meta text-ink-muted">Approval does not send email. Sending is a separate action.</p>
+                        </>
+                      ) : !workflowLoading && <p className="text-meta text-ink-soft">No pending or approved reply for this conversation.</p>}
+                    </div>
+                    ) : null}
                     <div>
                       <p className="text-meta font-medium text-ink-muted">Summary</p>
                       <p className="mt-1 text-caption leading-relaxed text-ink-soft">{selected.summary}</p>
@@ -364,11 +530,11 @@ export function ConversationsPage({ initialFilter = "all" }: ConversationsPagePr
                       <p className="text-meta font-medium text-ink-muted">Flag reason</p>
                       <p className="mt-1 text-caption leading-relaxed text-ink-soft">{selected.reason}</p>
                     </div>
-                    <div>
+                    {API_MODE === "mock" && <div>
                       <div className="flex items-center justify-between gap-2">
                         <p className="text-meta font-medium text-ink-muted">Suggested reply</p>
                         <span className="rounded-[4px] bg-muted px-1.5 py-0.5 text-label font-medium text-ink-soft">
-                          {API_MODE === "backend" ? "Read only" : "Editable"}
+                          Editable
                         </span>
                       </div>
                       <label htmlFor="reply-draft" className="sr-only">Suggested reply</label>
@@ -376,30 +542,28 @@ export function ConversationsPage({ initialFilter = "all" }: ConversationsPagePr
                         id="reply-draft"
                         value={draft}
                         onChange={(e) => setDraft(e.target.value)}
-                        disabled={isBusy || API_MODE === "backend"}
+                        disabled={isBusy}
                         className="mt-2 min-h-[220px] border-line bg-paper text-body leading-[1.65]"
                       />
                       <p className="mt-2 text-meta text-ink-muted">
-                        {API_MODE === "backend"
-                          ? "Approval is unavailable until an immutable draft and approval record are linked to this alert."
-                          : selected.humanTakeover
+                        {selected.humanTakeover
                           ? "AI replies are disabled because a human has taken over this thread."
                           : "Approval records the reviewed draft only; it does not send an email."}
                       </p>
-                    </div>
+                    </div>}
 
-                    {actionError ? <p className="rounded-md border border-destructive/20 bg-destructive/5 px-3 py-2 text-caption text-destructive">{actionError}</p> : null}
+                    {(actionError || currentWorkflow?.error || currentFailure?.error) ? <p className="rounded-md border border-destructive/20 bg-destructive/5 px-3 py-2 text-caption text-destructive">{actionError || currentWorkflow?.error || currentFailure?.error}</p> : null}
                     {actionNotice ? <p className="rounded-md border border-sage/20 bg-sage-soft/50 px-3 py-2 text-caption text-sage-strong">{actionNotice}</p> : null}
 
                     <div className="flex flex-wrap gap-2">
-                      <Button onClick={() => void runAction("approve")} disabled={!canReviewDraft} className="h-9 gap-1.5 bg-ink text-caption text-primary-foreground hover:bg-ink/90">
+                      {API_MODE === "mock" && <Button onClick={() => void runAction("approve")} disabled={!canReviewDraft} className="h-9 gap-1.5 bg-ink text-caption text-primary-foreground hover:bg-ink/90">
                         {isBusy ? <Loader2 className="size-4 animate-spin" aria-hidden="true" /> : <CheckCircle2 className="size-4" aria-hidden="true" />}
                         Approve draft
-                      </Button>
-                      <Button variant="outline" onClick={() => void runAction("edit")} disabled={!canReviewDraft || !draftChanged} className="h-9 gap-1.5 border-line bg-card text-caption">
+                      </Button>}
+                      {API_MODE === "mock" && <Button variant="outline" onClick={() => void runAction("edit")} disabled={!canReviewDraft || !draftChanged} className="h-9 gap-1.5 border-line bg-card text-caption">
                         <Edit3 className="size-4" aria-hidden="true" />
                         Save edited draft
-                      </Button>
+                      </Button>}
                       <Button variant="outline" onClick={() => void runAction("takeover")} disabled={isBusy || !actionAlertId || selected.humanTakeover} className="h-9 gap-1.5 border-line bg-card text-caption">
                         <PauseCircle className="size-4" aria-hidden="true" />
                         Take Over

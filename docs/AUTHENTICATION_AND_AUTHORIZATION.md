@@ -72,7 +72,7 @@ The Zod environment parser does not print environment values. Do not log passwor
 
 ## Database and migration status
 
-The Prisma schema adds `User.passwordHash` and `RefreshSession`. No Prisma migration directory/history currently exists. These changes are therefore **schema-only** and are not deployed to Neon or any other database. Choose and review the migration baseline before applying schema changes. Do not use `prisma migrate`, `prisma db push`, or destructive database commands without explicit approval.
+The Prisma schema includes `User.passwordHash` and `RefreshSession`. Both migrations were applied to the configured Neon database after a user-authorized reset on 2026-12-17; other databases require their own review. Follow the [migration guide](DATABASE_MIGRATIONS.md) and obtain explicit approval before database changes.
 
 ## Current limitations and decisions
 

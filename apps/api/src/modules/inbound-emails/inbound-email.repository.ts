@@ -93,7 +93,7 @@ export class PrismaInboundEmailRepository implements InboundEmailRepository {
             throw new HttpError(404, "Email account not found.");
           }
 
-          await transaction.$queryRaw`
+          await transaction.$executeRaw`
             SELECT pg_advisory_xact_lock(hashtextextended(${lockKey}, 0))
           `;
 

@@ -150,6 +150,7 @@ export class AiApprovalService {
       parsed.data.status,
       parsed.data.page,
       parsed.data.limit,
+      parsed.data.conversationId,
     );
     return {
       items: result.approvals.map(toDto),

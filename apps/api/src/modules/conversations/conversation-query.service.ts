@@ -153,6 +153,11 @@ export class ConversationQueryService {
     this.repository = repository;
   }
 
+  async recentInbound(tenantId: string): Promise<ConversationMessageDto[]> {
+    const messages = await this.repository.getRecentInbound(tenantId);
+    return messages.map((message) => toMessageDto(message, true));
+  }
+
   async list(tenantId: string, query: ConversationListQuery): Promise<ConversationInboxPage> {
     const result = await this.repository.list(tenantId, query);
     return {

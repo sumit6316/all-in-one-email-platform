@@ -1,4 +1,5 @@
 import { HttpError } from "../../errors/http-error.ts";
+import { logger } from "../../logger.ts";
 import { getConfiguredPermissions } from "../../auth/permissions.ts";
 import type { Authenticator } from "../../auth/auth.middleware.ts";
 import {
@@ -18,6 +19,8 @@ import type {
   GmailSyncSummary,
 } from "./email-account.types.ts";
 import { normalizeGmailMessage } from "./gmail/gmail.message.service.ts";
+import type { NormalizedGmailMessage } from "./gmail/gmail.types.ts";
+import type { GmailSyncOptions } from "./email-account.validation.ts";
 import type { WorkflowActor, AiWorkflowOrchestrator } from "../ai-workflow/ai-workflow.types.ts";
 import { hasWorkflowPermissions } from "../ai-workflow/ai-workflow.service.ts";
 
@@ -27,6 +30,7 @@ interface WorkflowSyncContext {
 }
 
 const SYNC_PAGE_SIZE = 100;
+const MAX_RANGE_MESSAGES = 500;
 const THREAD_FETCH_CONCURRENCY = 5;
 
 function normalizedEmail(value: string): string {
@@ -214,6 +218,7 @@ export class EmailAccountService {
     tenantId: string,
     accountId: string,
     workflowContext?: WorkflowSyncContext,
+    options: GmailSyncOptions = { mode: "default" },
   ): Promise<GmailSyncSummary> {
     const account = await this.repository.get(tenantId, accountId);
     if (!account) throw new HttpError(404, "Email account not found.");
@@ -229,6 +234,7 @@ export class EmailAccountService {
         account,
         accessToken,
         workflowContext,
+        options,
       );
     } catch (error) {
       if (!(error instanceof GoogleAuthorizationRevokedError)) throw error;
@@ -246,6 +252,7 @@ export class EmailAccountService {
         account,
         refreshedAccessToken,
         workflowContext,
+        options,
       );
     } catch (error) {
       if (!(error instanceof GoogleAuthorizationRevokedError)) throw error;
@@ -260,11 +267,16 @@ export class EmailAccountService {
     account: NonNullable<Awaited<ReturnType<EmailAccountRepository["get"]>>>,
     accessToken: string,
     workflowContext?: WorkflowSyncContext,
+    options: GmailSyncOptions = { mode: "default" },
   ): Promise<GmailSyncSummary> {
     const profile = await this.profileService.getProfile(accessToken);
     const profileEmail = normalizedEmail(profile.emailAddress);
     if (profileEmail !== account.email) {
       throw new HttpError(409, "The connected Google identity no longer matches this Gmail account.");
+    }
+
+    if (options.mode !== "default") {
+      return this.syncSelected(tenantId, accountId, account, accessToken, options, workflowContext);
     }
 
     const page = await this.messageService.listMessages(accessToken, {
@@ -274,7 +286,8 @@ export class EmailAccountService {
     const threadIds = [...new Set(page.messages.map((message) => message.threadId))];
     let messagesProcessed = 0;
     let threadsProcessed = 0;
-
+    let created = 0;
+    let duplicates = 0;
     for (let offset = 0; offset < threadIds.length; offset += THREAD_FETCH_CONCURRENCY) {
       const batch = threadIds.slice(offset, offset + THREAD_FETCH_CONCURRENCY);
       const threads = await Promise.all(
@@ -310,6 +323,8 @@ export class EmailAccountService {
           );
         }
         messagesProcessed += result.createdCount + result.duplicateCount;
+        created += result.createdCount;
+        duplicates += result.duplicateCount;
         threadsProcessed += 1;
       }
     }
@@ -326,6 +341,155 @@ export class EmailAccountService {
       threadsProcessed,
       messagesProcessed,
       continuationAvailable: Boolean(page.nextPageToken),
+      fetched: messagesProcessed,
+      imported: created,
+      skipped: duplicates,
+      failed: 0,
+    };
+  }
+
+  private async syncSelected(
+    tenantId: string,
+    accountId: string,
+    account: NonNullable<Awaited<ReturnType<EmailAccountRepository["get"]>>>,
+    accessToken: string,
+    options: Exclude<GmailSyncOptions, { mode: "default" }>,
+    workflowContext?: WorkflowSyncContext,
+  ): Promise<GmailSyncSummary> {
+    let query = "in:inbox";
+    let target = MAX_RANGE_MESSAGES;
+    if (options.mode === "dateRange") {
+      const after = Date.parse(`${options.from}T00:00:00.000Z`) / 1000 - 1;
+      const before = Date.parse(`${options.to}T00:00:00.000Z`) / 1000 + 86_400;
+      query += ` after:${after} before:${before}`;
+    } else {
+      target = options.limit;
+    }
+
+    // Gmail lists messages newest first by internal date.
+    const selected: { id: string; threadId: string }[] = [];
+    const seenPageTokens = new Set<string>();
+    let pageToken: string | undefined;
+    let more = false;
+    do {
+      const page = await this.messageService.listMessages(accessToken, {
+        query,
+        maxResults: Math.min(SYNC_PAGE_SIZE, target - selected.length),
+        ...(pageToken ? { pageToken } : {}),
+      });
+      for (const message of page.messages) {
+        if (selected.length < target && !selected.some((item) => item.id === message.id)) {
+          selected.push(message);
+        }
+      }
+      pageToken = page.nextPageToken ?? undefined;
+      if (pageToken && seenPageTokens.has(pageToken)) {
+        throw new HttpError(502, "Google returned a repeated Gmail page token.");
+      }
+      if (pageToken) seenPageTokens.add(pageToken);
+      more = Boolean(pageToken);
+    } while (pageToken && selected.length < target);
+
+    let imported = 0;
+    let skipped = 0;
+    let outsideRange = 0;
+    let failed = 0;
+    let threadsProcessed = 0;
+    const messagesByThread = new Map<string, NormalizedGmailMessage[]>();
+    for (let offset = 0; offset < selected.length; offset += THREAD_FETCH_CONCURRENCY) {
+      const batch = selected.slice(offset, offset + THREAD_FETCH_CONCURRENCY);
+      const settled = await Promise.allSettled(
+        batch.map(async (reference) => {
+          const message = await this.messageService.getMessage(accessToken, reference.id);
+          if (message.id !== reference.id || message.threadId !== reference.threadId) {
+            throw new HttpError(502, "Google returned an unexpected Gmail message.");
+          }
+          return normalizeGmailMessage(message, account.email);
+        }),
+      );
+      for (const outcome of settled) {
+        if (outcome.status === "rejected") {
+          if (outcome.reason instanceof GoogleAuthorizationRevokedError) throw outcome.reason;
+          logger.error(
+            {
+              accountId,
+              errorName: outcome.reason instanceof Error ? outcome.reason.name : "UnknownError",
+            },
+            "Gmail message synchronization failed",
+          );
+          failed += 1;
+          continue;
+        }
+        const message = outcome.value;
+        if (options.mode === "dateRange") {
+          const time = message.occurredAt.getTime();
+          if (time < Date.parse(`${options.from}T00:00:00.000Z`) ||
+              time >= Date.parse(`${options.to}T00:00:00.000Z`) + 86_400_000) {
+            skipped += 1;
+            outsideRange += 1;
+            continue;
+          }
+        }
+        const thread = messagesByThread.get(message.providerThreadId) ?? [];
+        thread.push(message);
+        messagesByThread.set(message.providerThreadId, thread);
+      }
+    }
+
+    for (const normalized of messagesByThread.values()) {
+      try {
+        const result = await this.inboundEmailProcessor.processThread(
+          { tenantId, emailAccountId: accountId },
+          normalized.map((message) => ({
+            providerMessageId: message.providerMessageId,
+            providerThreadId: message.providerThreadId,
+            from: message.fromEmailNormalized,
+            to: [message.toEmailNormalized],
+            cc: message.ccEmailNormalized,
+            subject: message.subject,
+            bodyText: message.bodyText,
+            receivedAt: message.occurredAt,
+            providerMetadata: message.providerMetadata,
+          })),
+        );
+        imported += result.createdCount;
+        skipped += result.duplicateCount;
+        threadsProcessed += 1;
+        if (
+          this.aiWorkflow &&
+          workflowContext &&
+          hasWorkflowPermissions(workflowContext.permissions) &&
+          result.newLatestInboundMessageId
+        ) {
+          this.aiWorkflow.schedule(workflowContext.actor, result.newLatestInboundMessageId);
+        }
+      } catch (error) {
+        logger.error(
+          { accountId, errorName: error instanceof Error ? error.name : "UnknownError" },
+          "Gmail thread processing failed",
+        );
+        failed += normalized.length;
+      }
+    }
+
+    // Only a fully successful run advances lastSyncedAt; the default cursor is left untouched.
+    if (failed === 0) {
+      const saved = await this.repository.saveSyncTimestamp(
+        tenantId,
+        accountId,
+        new Date(),
+      );
+      if (!saved) throw new HttpError(409, "Email account changed during synchronization.");
+    }
+    return {
+      accountId,
+      threadsProcessed,
+      messagesProcessed: imported + skipped - outsideRange,
+      continuationAvailable: options.mode === "dateRange" && more,
+      fetched: selected.length,
+      imported,
+      skipped,
+      failed,
     };
   }
 

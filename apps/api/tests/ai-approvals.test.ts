@@ -76,6 +76,7 @@ function approval(status: ApprovalRecord["status"] = "pending"): ApprovalRecord 
 class MemoryApprovalRepository implements ApprovalRepository {
   result: ApprovalMutationResult = { kind: "changed", approval: approval() };
   requestedActor: ApprovalActor | null = null;
+  requestedConversationId: string | undefined;
 
   async submit(actor: ApprovalActor) {
     this.requestedActor = actor;
@@ -99,7 +100,8 @@ class MemoryApprovalRepository implements ApprovalRepository {
     return approval();
   }
 
-  async list() {
+  async list(_tenantId: string, _status: unknown, _page: number, _limit: number, conversationId?: string) {
+    this.requestedConversationId = conversationId;
     return { approvals: [approval()], total: 1 };
   }
 }
@@ -173,6 +175,13 @@ test("approval routes require authentication, explicit permissions, and tenant c
     assert.equal(payload.approval.status, "pending");
     assert.equal(payload.approval.emailSent, false);
     assert.equal(repository.requestedActor?.tenantId, tenantId);
+    permissions = ["ai:replies:review"];
+    const conversationId = randomUUID();
+    const list = await fetch(`${baseUrl}?conversationId=${conversationId}`, {
+      headers: { authorization: `Bearer ${token}` },
+    });
+    assert.equal(list.status, 200);
+    assert.equal(repository.requestedConversationId, conversationId);
   } finally {
     server.close();
     await once(server, "close");

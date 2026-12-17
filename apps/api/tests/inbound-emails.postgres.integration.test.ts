@@ -6,6 +6,11 @@ import { PrismaNeon } from "@prisma/adapter-neon";
 import { PrismaClient } from "../src/generated/prisma/client.ts";
 import { PrismaInboundEmailRepository } from "../src/modules/inbound-emails/inbound-email.repository.ts";
 import { InboundEmailService } from "../src/modules/inbound-emails/inbound-email.service.ts";
+import { PrismaEmailAccountRepository } from "../src/modules/email-accounts/email-account.repository.ts";
+import { EmailAccountService } from "../src/modules/email-accounts/email-account.service.ts";
+import { GmailClient } from "../src/modules/email-accounts/gmail/gmail.client.ts";
+import { GmailMessageService } from "../src/modules/email-accounts/gmail/gmail.message.service.ts";
+import { GmailProfileService } from "../src/modules/email-accounts/gmail/gmail.profile.service.ts";
 
 function databaseName(url: URL): string {
   return decodeURIComponent(url.pathname.replace(/^\/+/, ""));
@@ -62,7 +67,7 @@ test(
       const threadIndexes = await prisma.$queryRaw<
         Array<{ indexname: string; indexdef: string }>
       >`
-        SELECT indexname, indexdef
+        SELECT indexname::text AS indexname, indexdef
         FROM pg_indexes
         WHERE schemaname = current_schema()
           AND tablename = 'Conversation'
@@ -73,7 +78,7 @@ test(
       const messageIndexes = await prisma.$queryRaw<
         Array<{ indexname: string; indexdef: string }>
       >`
-        SELECT indexname, indexdef
+        SELECT indexname::text AS indexname, indexdef
         FROM pg_indexes
         WHERE schemaname = current_schema()
           AND tablename = 'EmailMessage'
@@ -213,6 +218,98 @@ test(
       assert.notEqual(differentAccount.conversationId, first.conversationId);
       assert.notEqual(differentTenant.conversationId, first.conversationId);
       assert.equal(await prisma.emailMessage.count({ where: { tenantId: tenantB } }), 1);
+
+      let currentId = "sync-now";
+      const gmailClient = new GmailClient(async (input) => {
+        const url = new URL(String(input));
+        if (url.pathname.endsWith("/profile")) {
+          return Response.json({
+            emailAddress: "support-c@example.test",
+            messagesTotal: 1,
+            threadsTotal: 1,
+          });
+        }
+        if (url.pathname.endsWith("/messages")) {
+          return Response.json({
+            messages: [{ id: currentId, threadId: `thread-${currentId}` }],
+          });
+        }
+        if (url.pathname.includes("/messages/")) {
+          return Response.json({
+            id: currentId,
+            threadId: `thread-${currentId}`,
+            internalDate: currentId === "sync-bad" ? "invalid" : "1772366400000",
+            payload: { headers: [
+              { name: "From", value: "alice@example.test" },
+              { name: "To", value: "support-c@example.test" },
+              { name: "Subject", value: "Gmail sync integration" },
+            ] },
+          });
+        }
+        return Response.json({
+          id: `thread-${currentId}`,
+          messages: [{
+            id: currentId,
+            threadId: `thread-${currentId}`,
+            internalDate: currentId === "sync-bad" ? "invalid" : "1772366400000",
+            payload: { headers: [
+              { name: "From", value: "alice@example.test" },
+              { name: "To", value: "support-c@example.test" },
+              { name: "Subject", value: "Gmail sync integration" },
+            ] },
+          }],
+        });
+      });
+      const syncService = new EmailAccountService(
+        new PrismaEmailAccountRepository(prisma),
+        {} as never,
+        {} as never,
+        new GmailProfileService(gmailClient),
+        new GmailMessageService(gmailClient),
+        { getAccessToken: async () => "test-token" } as never,
+        service,
+      );
+      for (const [id, options] of [
+        ["sync-now", { mode: "default" }],
+        ["sync-latest", { mode: "latest", limit: 1 }],
+        ["sync-range", { mode: "dateRange", from: "2026-03-01", to: "2026-03-01" }],
+      ] as const) {
+        currentId = id;
+        const imported = await syncService.sync(tenantA, accountC, undefined, options);
+        assert.deepEqual(
+          [imported.fetched, imported.imported, imported.skipped, imported.failed],
+          [1, 1, 0, 0],
+        );
+        const replayed = await syncService.sync(tenantA, accountC, undefined, options);
+        assert.deepEqual(
+          [replayed.fetched, replayed.imported, replayed.skipped, replayed.failed],
+          [1, 0, 1, 0],
+        );
+      }
+      assert.equal(await prisma.emailMessage.count({
+        where: {
+          tenantId: tenantA,
+          emailAccountId: accountC,
+          providerMessageId: { in: ["sync-now", "sync-latest", "sync-range"] },
+        },
+      }), 3);
+      const lastSyncedAt = (await prisma.emailAccount.findUniqueOrThrow({
+        where: { id: accountC },
+        select: { lastSyncedAt: true },
+      })).lastSyncedAt;
+      currentId = "sync-bad";
+      const failed = await syncService.sync(tenantA, accountC, undefined, {
+        mode: "latest",
+        limit: 1,
+      });
+      assert.deepEqual(
+        [failed.fetched, failed.imported, failed.skipped, failed.failed],
+        [1, 0, 0, 1],
+      );
+      assert.deepEqual((await prisma.emailAccount.findUniqueOrThrow({
+        where: { id: accountC },
+        select: { lastSyncedAt: true },
+      })).lastSyncedAt, lastSyncedAt);
     } finally {
       await prisma.auditLog.deleteMany({
         where: { tenantId: { in: [tenantA, tenantB] } },

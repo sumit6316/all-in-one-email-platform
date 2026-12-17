@@ -166,7 +166,11 @@ export class GoogleOAuthService {
     this.stateStore = stateStore;
     this.encryption = encryption;
     this.authService = authService;
-    this.configuration = dependencies.configuration ?? {};
+    this.configuration = dependencies.configuration ?? {
+      clientId: env.GOOGLE_CLIENT_ID,
+      clientSecret: env.GOOGLE_CLIENT_SECRET,
+      redirectUri: env.GOOGLE_REDIRECT_URI,
+    };
     this.fetchImplementation = dependencies.fetchImplementation ?? fetch;
     this.identityVerifier = dependencies.identityVerifier ?? verifyGoogleIdentity;
     this.now = dependencies.now ?? (() => new Date());
@@ -366,8 +370,8 @@ export class GoogleOAuthService {
     clientSecret: string;
   } {
     const config = {
-      clientId: this.configuration.clientId ?? env.GOOGLE_CLIENT_ID,
-      clientSecret: this.configuration.clientSecret ?? env.GOOGLE_CLIENT_SECRET,
+      clientId: this.configuration.clientId,
+      clientSecret: this.configuration.clientSecret,
     };
     if (!config.clientId || !config.clientSecret) {
       throw new HttpError(503, "Google OAuth is not configured.", true);
@@ -384,8 +388,7 @@ export class GoogleOAuthService {
     redirectUri: string;
   } {
     const credentials = this.requireClientCredentials();
-    const redirectUri =
-      this.configuration.redirectUri ?? env.GOOGLE_REDIRECT_URI;
+    const redirectUri = this.configuration.redirectUri;
     if (!redirectUri) {
       throw new HttpError(503, "Google OAuth is not configured.", true);
     }

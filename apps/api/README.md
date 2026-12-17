@@ -105,17 +105,16 @@ This executes a read-only `SELECT 1` through the existing Prisma Neon adapter an
 
 Prisma 7 uses the `prisma-client` generator and a custom ESM output directory at `src/generated/prisma`. The runtime uses `DATABASE_URL` with Neon serverless pooling through `@prisma/adapter-neon`. The Prisma CLI uses `DIRECT_URL` from `prisma.config.ts` for migrations and other database operations.
 
-The Prisma schema contains the existing authentication, lead, email-account, and conversation domain models. The Gmail integration adds only the approved Google credential/state and account-message association fields; inbound processing adds an optional conversation provider-thread ID and account-scoped thread uniqueness. It does not add duplicate domain models. These schema changes have not been applied to any database.
+The Prisma schema contains the existing application domain models. Both version-controlled migrations were applied to the configured Neon database after a user-authorized reset on 2026-12-17. See the [database migration guide](../../docs/DATABASE_MIGRATIONS.md) for other databases and future changes.
 
-Migration workflow:
+Non-writing setup commands:
 
 ```sh
 npm run prisma:validate
 npm run prisma:generate
-npm run prisma:migrate -- --name <migration_name>
 ```
 
-Do not run migration commands until the exact migration has been explained and explicitly approved. Migrations may change database state. Never run `prisma migrate reset` or destructive database commands.
+Migration creation and deployment write to a database. Follow the guide and obtain explicit target and SQL approval first. Never reset an existing database.
 
 ## Architecture
 
@@ -146,7 +145,7 @@ Authentication endpoints are mounted under `/api/auth`:
 
 Registration and login require an allowed `Origin`. Refresh and logout additionally require the CSRF cookie and matching `X-CSRF-Token` header. Refresh tokens are only returned in HttpOnly cookies; do not copy them into application storage or logs.
 
-The current Prisma schema has not been applied to a database. This repository currently has no Prisma migration history, so a migration baseline must be agreed before deploying the schema. Do not run `prisma migrate` or `db push` against a database until the migration has been reviewed and explicitly approved.
+The prepared migration history is not proof that any existing database matches the schema. Follow the [adoption procedure](../../docs/DATABASE_MIGRATIONS.md#existing-databases-and-adoption) before deploying.
 
 ## Lead management
 
@@ -167,7 +166,7 @@ Email addresses are trimmed and lowercased. Duplicate active emails are detected
 
 The lead permission keys are `leads:read`, `leads:create`, `leads:update`, `leads:delete`, and `leads:import`. No role grants were added. Existing roles remain default-deny until an authorized administrator provisions these exact keys through an approved process.
 
-The Prisma `Lead` model does not itself declare a unique active-email constraint. The repository checks duplicates in PostgreSQL Serializable transactions and retries serialization/unique conflicts, but this code does not add a database index or migration. A database-level partial unique index on `(tenantId, emailNormalized) WHERE deletedAt IS NULL` would be needed to protect against writers that bypass this repository; review and approve that schema change separately. No migration is run by this implementation.
+The Prisma `Lead` model does not itself declare a unique active-email constraint. The repository checks duplicates in PostgreSQL Serializable transactions and retries serialization/unique conflicts; the custom migration also adds a partial unique index on `(tenantId, emailNormalized) WHERE deletedAt IS NULL`.
 
 ## Gmail account integration
 
@@ -193,14 +192,14 @@ Endpoints:
 | `GET /api/email-accounts/:id` | `email-accounts:read` | Gets one account in the active tenant. |
 | `GET /api/email-accounts/google/connect` | `email-accounts:connect` | Returns `{ "authorizationUrl": "..." }` for Google consent. |
 | `GET /api/email-accounts/google/callback` | Bound OAuth state | Validates and consumes the stored state, exchanges the code, verifies Google identity, and returns `{ "emailAccount": ... }`. |
-| `POST /api/email-accounts/:id/sync` | `email-accounts:sync` | Imports one Gmail message page grouped by thread; the response indicates whether another page is available. |
+| `POST /api/email-accounts/:id/sync` | `email-accounts:sync` | Manually imports `{ "mode": "latest", "limit": 10 }` or `{ "mode": "dateRange", "from": "2026-01-01", "to": "2026-01-31" }`. Dates are inclusive UTC calendar dates. Empty requests and `{ "mode": "default" }` retain the legacy page-based sync. |
 | `DELETE /api/email-accounts/:id` | `email-accounts:disconnect` | Disconnects the account locally and requests Google token revocation. |
 
 The authorization URL uses a cryptographically random, short-lived, single-use state, nonce, and PKCE challenge, and requests incremental consent while retaining previously granted scopes. The state record is bound to the initiating tenant and refresh session; the callback rechecks session validity, active membership, and `email-accounts:connect`. User, session, and tenant values are never taken from callback query parameters. Google ID-token signature, issuer, audience, expiry, verified email, and nonce are checked. Workspace classification uses the verified `hd` claim; an email suffix alone is not sufficient. A verified Gmail address may be classified as consumer; other accounts without a verified hosted-domain claim are `unknown`.
 
 Access and refresh tokens and OAuth PKCE verifiers are encrypted with AES-256-GCM and authenticated associated data. Credential key version is stored with each ciphertext. Only the current configured key version is available to this process; rotating the key requires a planned re-encryption procedure while the old key is still available. Do not replace the key in production without that procedure. Confirmed `invalid_grant` or Gmail API authorization failure marks the account for reconnection and clears locally stored credentials. Disconnect clears local tokens even if Google revocation cannot be confirmed; in that case the API returns a safe error and the user may revoke access in their Google account settings.
 
-Gmail message content is treated as untrusted input. The sync stores message text and metadata only, does not fetch attachments, and links a lead only when a normalized participant address exactly matches an active lead in the same tenant. The sync endpoint processes at most 100 message references per call and reports continuation; repeated pages are idempotent per tenant/account/provider message ID. The current implementation does not use Gmail History API or push notifications.
+Gmail message content is treated as untrusted input. Connecting an account, startup, and dashboard refresh do not import Gmail messages. The sync stores message text and metadata only, does not fetch attachments, and links a lead only when a normalized participant address exactly matches an active lead in the same tenant. Legacy default sync processes one page; latest sync selects at most 100 inbox messages; date-range sync selects at most 500 and reports when more are available. Repeated imports are idempotent per tenant/account/provider message ID. AI processing happens separately and is not included in the sync success count. The current implementation does not use Gmail History API or push notifications.
 
 The permission keys are `email-accounts:read`, `email-accounts:connect`, `email-accounts:sync`, and `email-accounts:disconnect`. No roles receive these permissions automatically; authorization remains default-deny. Proposed grants for a later, separately approved provisioning step:
 
@@ -216,6 +215,8 @@ The app's current registration flow creates an owner role with an empty permissi
 ## Outbound Gmail sending engine
 
 Outbound sends are initiated only for an existing `OutboundMessage` whose exact immutable `DraftVersion` has an approved `ApprovalRequest`. Sending does not accept a client-supplied recipient, subject, or body. The send transaction revalidates approval/hash integrity, the newest inbound message, active human takeover, conversation/account ownership, tenant `SystemControl`, email suppression, current email classification, and any matching `IntentRule` escalation immediately before claiming the message. Gmail receives a plain-text MIME reply with thread headers and a deterministic RFC Message-ID. Attachments, HTML bodies, CC, and BCC are not supported by the current models/API.
+
+Relay limits each connected account to 10 accepted or in-flight sends per Asia/Kolkata calendar day. Unresolved submissions continue to reserve capacity until reconciled. This limit counts Relay submissions, not messages sent outside Relay.
 
 | Method and path | Permission | Behavior |
 | --- | --- | --- |
@@ -281,11 +282,11 @@ Permissions are `knowledge:read`, `knowledge:create`, `knowledge:update`, `knowl
 | Manager | read, create, update, delete, submit, retrieve |
 | Member | read, retrieve |
 
-### Approved Prisma design and unapplied database SQL
+### Prisma design and historical SQL reference
 
 The approved Prisma changes add `KnowledgeBaseEntry.currentVersion`, `KnowledgeSourceType` and `KnowledgeApprovalStatus`, immutable `KnowledgeBaseRevision` snapshots, and tenant-qualified `KnowledgeBaseChunk` rows with `embedding Unsupported("vector(1536)")?`. The revision/chunk foreign keys include `tenantId`; uniqueness prevents duplicate versions and chunk ordinals within a revision.
 
-Neon currently documents pgvector as available across plans. This implementation has **not** checked whether it is enabled in any configured Neon database. Before any database rollout, review the migration against that database and explicitly approve it. The SQL below is a design reference, not a command that has been run:
+The configured Neon database has pgvector installed through the initial migration. Before any other database rollout, review the migration and obtain approval. The SQL below is a historical design reference, not the migration that was run:
 
 ```sql
 CREATE EXTENSION IF NOT EXISTS vector;
@@ -367,7 +368,7 @@ CREATE INDEX "KnowledgeBaseChunk_content_fts_idx"
   ON "KnowledgeBaseChunk" USING gin (to_tsvector('english', "content"));
 ```
 
-The HNSW index accelerates cosine search and GIN accelerates lexical matching; tenant-qualified foreign keys/predicates enforce isolation. Existing sources are backfilled as manual revision 1 without chunks; they must be re-indexed before retrieval. Legacy records whose `approved` flag lacks either approver membership or approval timestamp are backfilled as drafts, so they require the normal review workflow before retrieval. The extension, DDL, backfill, and indexes remain unapplied. Do not run `prisma migrate`, `prisma db push`, or SQL against Neon as part of this phase.
+The HNSW index accelerates cosine search and GIN accelerates lexical matching; tenant-qualified foreign keys/predicates enforce isolation. The configured Neon database was reset and initialized using the version-controlled migrations, not the historical SQL above. Existing databases require a separately reviewed backfill and adoption procedure.
 
 ## Conversation management
 
@@ -376,6 +377,7 @@ The conversation API is mounted at `/api/conversations`. It uses the existing `C
 | Method and path | Permission | Behavior |
 | --- | --- | --- |
 | `GET /api/conversations` | `conversations:read` | Tenant-scoped inbox with pagination, text search, status, intent, urgency, lead, assignee, takeover, date range, and stable sorting filters. |
+| `GET /api/conversations/recent-inbound` | `conversations:read` | Returns up to 25 recently imported inbound message previews for the selected tenant, ordered by import time. |
 | `GET /api/conversations/:conversationId` | `conversations:read` | Conversation, lead, email account, active takeover, and safe alert details. |
 | `GET /api/conversations/:conversationId/messages` | `conversations:read` | Chronological, paginated message history with plain-text bodies; HTML is not executed or rendered. |
 | `GET /api/conversations/:conversationId/alerts` | `conversations:read` | Safe alert status, intent, urgency, timestamps, and resolver identity. |
@@ -388,7 +390,7 @@ All endpoints require authentication, an active selected-tenant membership, and 
 
 Conversation status values are the schema enum `open`, `needs_review`, and `closed`. The explicitly approved transitions are `open -> needs_review|closed`, `needs_review -> open|closed`, and `closed -> open|needs_review`; setting the current status is an idempotent no-op. Entering `closed` sets `closedAt`; leaving it clears `closedAt`. Takeover sets `humanTakeover=true`, status `needs_review`, and review status `taken_over`, and resolves pending alerts as `taken_over`. Release ends the active takeover, sets `humanTakeover=false` and review status `needs_review`, and leaves the conversation status as `needs_review`.
 
-The schema change required for tenant-safe assignment adds nullable `Conversation.assignedMembershipId`, a tenant-qualified foreign key to `Membership(tenantId, id)`, and an index on `(tenantId, assignedMembershipId, updatedAt)`. This is present in the Prisma schema/client but has not been applied to a database. There is no resolver-membership field on `HumanTakeover`; release actor and timestamp are instead captured in the audit record and existing `endedAt`.
+The schema change required for tenant-safe assignment adds nullable `Conversation.assignedMembershipId`, a tenant-qualified foreign key to `Membership(tenantId, id)`, and an index on `(tenantId, assignedMembershipId, updatedAt)`. These are included in the initial migration. There is no resolver-membership field on `HumanTakeover`; release actor and timestamp are instead captured in the audit record and existing `endedAt`.
 
 The application serializes takeover actions by locking the tenant-scoped conversation row. For database-level protection against other writers that do not use this repository, the separately approved deployment index is:
 
@@ -398,7 +400,7 @@ CREATE UNIQUE INDEX "HumanTakeover_one_active_per_conversation_uidx"
   WHERE "status" = 'active';
 ```
 
-No migration has been created or executed for this index. The index must be reviewed and included in a reviewed migration before deployment; do not apply it directly or run `prisma db push`.
+The custom migration includes this index. Review the migration before applying it to any other database.
 
 Permission keys are `conversations:read`, `conversations:update`, `conversations:assign`, and `conversations:takeover`. Authorization remains default-deny and no permission grants were made. The following is a **proposed role matrix only**, not an implemented policy:
 
@@ -417,7 +419,7 @@ Gmail synchronization sends normalized thread messages to the internal `src/modu
 
 The processor normalizes sender and recipient addresses, stores plain-text bodies as untrusted content, ignores raw HTML, and accepts only opaque references for `bodyHtmlRef`. Provider metadata is allowlisted before being recorded in the associated audit event. Lead association uses exact normalized participant addresses in the same tenant; otherwise the conversation's lead remains null. Conversation matching uses tenant, email account, and provider thread ID.
 
-Idempotency uses the existing unique `EmailMessage` key `(tenantId, emailAccountId, providerMessageId)`. Conversation matching additionally requires the approved nullable `Conversation.providerThreadId` field and unique `(tenantId, emailAccountId, providerThreadId)` constraint. The schema/client changes have not been migrated to a database. Apply them only through an explicitly reviewed migration; no migration is run by this implementation.
+Idempotency uses the existing unique `EmailMessage` key `(tenantId, emailAccountId, providerMessageId)`. Conversation matching additionally requires the nullable `Conversation.providerThreadId` field and unique `(tenantId, emailAccountId, providerThreadId)` constraint. These are included in the initial migration.
 
 The inbound PostgreSQL integration scenarios run only when `INBOUND_EMAIL_TEST_DATABASE_URL` and `INBOUND_EMAIL_TEST_DATABASE_ACKNOWLEDGED=isolated` are set. The test URL must use a different host than `DATABASE_URL` and a database name ending in `_test`. Its database must already have the current schema; the test does not migrate or reset it. Without this explicit opt-in, those scenarios are skipped.
 
@@ -452,7 +454,7 @@ Permissions are `ai:intelligence:read` and `ai:intelligence:run`. Authorization 
 | Manager | read, run |
 | Member | read |
 
-The unit tests mock the classifier and repository. No AI intelligence PostgreSQL integration test is enabled in this phase. The existing schema has not been applied to a database, so the `AiExecution`/`PipelineEvent` tables and all other pending project schema changes must be included in an approved migration before deployment.
+The unit tests mock the classifier and repository. No AI intelligence PostgreSQL integration test is enabled in this phase. The initial migration includes `AiExecution` and `PipelineEvent`.
 
 ## AI reply drafting (Phase B)
 
@@ -476,7 +478,7 @@ Approval uses the existing `ApprovalRequest`, `DraftVersion`, `OutboundMessage`,
 
 | Method and path | Permission | Behavior |
 | --- | --- | --- |
-| `GET /api/ai/approvals?status=pending&page=1&limit=25` | `ai:replies:review` | Paginated review queue; defaults to pending requests. |
+| `GET /api/ai/approvals?status=pending&page=1&limit=25` | `ai:replies:review` | Paginated review queue; defaults to pending requests and accepts an optional `conversationId`. |
 | `GET /api/ai/approvals/:approvalId` | `ai:replies:review` | Retrieves draft, recipient, conversation and decision metadata without OAuth credentials. |
 | `POST /api/ai/approvals/drafts/:draftId/submit` | `ai:replies:submit` | Submits an eligible immutable draft for human review. |
 | `POST /api/ai/approvals/:approvalId/approve` | `ai:replies:approve` | Approves the exact verified hash; does not send email. |
@@ -495,9 +497,9 @@ After Gmail synchronization persists a newly-created latest inbound message, the
 
 Failures are recorded with safe stage and error codes in `AiExecution`, `PipelineEvent`, and `AuditLog`; email content, provider response bodies and credentials are excluded. This scheduler is in-process, not a durable queue: a process shutdown can interrupt scheduled work. Authorized users can retry explicitly through the endpoint above; no queue service is added in this phase.
 
-### Approved, unapplied draft-provenance schema design
+### Draft-provenance schema design
 
-The approved Prisma changes add nullable `DraftVersion.sourceMessageId` with a tenant-qualified foreign key to `EmailMessage(tenantId,id)`. The approved hash constraint is scoped to `(tenantId, conversationId, sourceMessageId, draftHash)`, so identical content can be attached to a different inbound message without allowing duplicate content versions for the same source. Existing versions remain valid with a null source message. The Prisma schema/client has been updated and validated, but no database migration or database write has been executed.
+The approved Prisma changes add nullable `DraftVersion.sourceMessageId` with a tenant-qualified foreign key to `EmailMessage(tenantId,id)`. The approved hash constraint is scoped to `(tenantId, conversationId, sourceMessageId, draftHash)`, so identical content can be attached to a different inbound message without allowing duplicate content versions for the same source. Existing versions remain valid with a null source message. The initial migration contains this schema.
 
 Proposed SQL design only (not executed):
 
@@ -623,6 +625,6 @@ The default-deny role system remains authoritative; missing permissions cause th
 
 ### Database changes and testing
 
-The Prisma schema now defines `FollowUpSequence`, the tenant default time zone, durable job status/lease fields on `FollowUp`, and tenant-qualified relations/unique indexes. These are schema-source changes only. No migration, `db push`, SQL, or database connection was run. The database must be backed up and an isolated migration reviewed and approved before deployment; do not start the follow-up worker against a database that has not been migrated.
+The Prisma schema defines `FollowUpSequence`, the tenant default time zone, durable job status/lease fields on `FollowUp`, and tenant-qualified relations/unique indexes. These are included in the initial migration. Review and approve migrations for each target; do not start the follow-up worker against a database that has not been migrated.
 
 Run unit tests with `npm test`; follow-up time-zone and approval-gating tests use local mocks and do not send email or require PostgreSQL. PostgreSQL integration tests remain opt-in and must use an isolated test database.

@@ -1,4 +1,5 @@
 import { HttpError } from "../../errors/http-error.ts";
+import { logger } from "../../logger.ts";
 import {
   GoogleApiError,
   GoogleAuthorizationRevokedError,
@@ -193,21 +194,15 @@ export class OutboundEmailService {
       };
     }
     const claimed = requireClaim(claimResult);
+    let providerMessage: { messageId: string; threadId: string };
     try {
-      const providerMessage = await this.sendWithRefresh(
+      providerMessage = await this.sendWithRefresh(
         actor,
         claimed,
         access,
         raw,
         threading.sourceThreadId,
       );
-      await this.repository.markSubmitted(
-        actor,
-        claimed.id,
-        providerMessage,
-        this.clock(),
-      );
-      return { message: await this.get(actor.tenantId, claimed.id), alreadySubmitted: false };
     } catch (error) {
       const failure = failureKind(error, this.clock());
       await this.repository.markFailure(
@@ -236,6 +231,26 @@ export class OutboundEmailService {
       }
       throw new HttpError(502, "Gmail did not accept the outbound reply.", true);
     }
+    try {
+      await this.repository.markSubmitted(actor, claimed.id, providerMessage, this.clock());
+    } catch (error) {
+      logger.error(
+        { messageId: claimed.id, errorName: error instanceof Error ? error.name : "UnknownError" },
+        "Could not persist Gmail submission",
+      );
+      await this.repository.markFailure(
+        actor,
+        claimed.id,
+        { kind: "submission_unknown", safeCode: "gmail_submission_persistence_unknown" },
+        this.clock(),
+      );
+      throw new HttpError(
+        503,
+        "Gmail accepted the reply, but its saved status is uncertain; reconcile before retrying.",
+        true,
+      );
+    }
+    return { message: await this.get(actor.tenantId, claimed.id), alreadySubmitted: false };
   }
 
   async reconcile(

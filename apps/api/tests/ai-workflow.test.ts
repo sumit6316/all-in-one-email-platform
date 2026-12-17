@@ -60,6 +60,7 @@ function result(
 
 class FakeIntelligence {
   calls = 0;
+  explicitReanalysis = false;
   response = {
     analysis: {
       id: randomUUID(),
@@ -70,8 +71,9 @@ class FakeIntelligence {
   };
   error: Error | null = null;
 
-  async analyze() {
+  async analyze(_actor: WorkflowActor, _messageId: string, explicitReanalysis = false) {
     this.calls += 1;
+    this.explicitReanalysis = explicitReanalysis;
     if (this.error) throw this.error;
     return this.response;
   }
@@ -127,6 +129,9 @@ class FakeFailures {
   async hasWorkflowPermissions() {
     return this.allowed;
   }
+  async lastFailure() {
+    return null;
+  }
   async recordFailure(input: {
     actor: WorkflowActor;
     messageId: string;
@@ -176,6 +181,7 @@ test("mandatory escalation and missing relevant knowledge stop before approval",
   noContext.drafting.response = { status: "no_relevant_context", draft: null };
   await noContext.orchestrator.run(actor(), messageId);
   assert.equal(noContext.approvals.calls, 0);
+  assert.deepEqual(noContext.failures.records, [{ stage: "drafting", safeErrorCode: "no_relevant_context" }]);
 });
 
 test("workflow errors persist only a safe failure code and stage", async () => {
@@ -209,4 +215,11 @@ test("workflow automation requires every action permission", async () => {
   assert.equal(intelligence.calls, 0);
   assert.equal(drafting.calls, 0);
   assert.equal(approvals.calls, 0);
+});
+
+test("scheduled retries request a fresh analysis", async () => {
+  const { orchestrator, intelligence } = setup();
+  orchestrator.schedule(actor(), messageId, true);
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.equal(intelligence.explicitReanalysis, true);
 });

@@ -548,6 +548,27 @@ test("successful Gmail submission is idempotent and can reconcile after an ambig
   assert.equal(reconciliation.message.status, "provider_submitted");
 });
 
+test("a persistence error after Gmail acceptance remains uncertain and cannot be resent", async () => {
+  await loaded;
+  const repository = new MemoryOutboundRepository();
+  repository.markSubmitted = async () => { throw new HttpError(409, "database state changed"); };
+  const mock = createGmailFetch();
+  const service = new OutboundEmailService(repository, new GmailClient(mock.fetcher), {
+    async getAccessTokenWithScopes() {
+      return {
+        accessToken: "test-access-token",
+        scope: "https://www.googleapis.com/auth/gmail.readonly https://www.googleapis.com/auth/gmail.send",
+      };
+    },
+  });
+  await assert.rejects(service.send(actor, MESSAGE_ID), (error: unknown) =>
+    error instanceof HttpError && error.statusCode === 503 && error.message.includes("reconcile"));
+  assert.equal(repository.message.status, "submission_unknown");
+  assert.equal(repository.failures[0]?.safeCode, "gmail_submission_persistence_unknown");
+  await assert.rejects(service.send(actor, MESSAGE_ID, "retry"));
+  assert.equal(mock.sends(), 1);
+});
+
 test("concurrent send requests claim one outbound message once", async () => {
   await loaded;
   const repository = new MemoryOutboundRepository();
@@ -575,5 +596,73 @@ test("concurrent send requests claim one outbound message once", async () => {
   assert.equal(results.filter((result) => result.status === "fulfilled").length, 1);
   assert.equal(repository.claims, 1);
   assert.equal(mock.sends(), 1);
+});
+
+test("daily send gate uses account-scoped Kolkata days and reserves in-flight submissions", async () => {
+  const { PrismaOutboundEmailRepository } = await import(
+    "../src/modules/outbound-emails/outbound-email.repository.ts"
+  );
+  const original = candidate();
+  const row = {
+    ...original,
+    draftVersion: { ...original.draftVersion, sourceMessage: original.sourceMessage },
+    conversation: { ...original.conversation, humanTakeovers: [] },
+  };
+  let count = 9;
+  let countWhere: unknown;
+  let lockKey: unknown;
+  let blockedReason: string | null = null;
+  const transaction = {
+    $queryRaw: async (strings: TemplateStringsArray) => {
+      const sql = strings.join("?");
+      if (sql.includes('"Membership"')) {
+        return [{ roleTenantId: TENANT_ID, systemRole: false, permissions: ["outbound:send"] }];
+      }
+      if (sql.includes('"SystemControl"')) return [{ state: "running", sendingPaused: false }];
+      return [{ id: MESSAGE_ID }];
+    },
+    $executeRaw: async (_strings: TemplateStringsArray, value: unknown) => { lockKey = value; return 1 },
+    outboundMessage: {
+      findFirst: async () => row,
+      count: async (input: { where: unknown }) => { countWhere = input.where; return count },
+      update: async (input: { data: { status?: "sending"; blockedReason?: string | null } }) => {
+        if (input.data.status) row.status = input.data.status as "approved";
+        if (input.data.blockedReason) blockedReason = input.data.blockedReason;
+      },
+    },
+    emailMessage: { findFirst: async () => ({ id: SOURCE_ID }) },
+    aiExecution: { findFirst: async () => ({ pipelineEvents: [{ metadata: { result: { intent: "faq", escalationRequired: false } } }] }) },
+    intentRule: { findUnique: async () => null },
+    suppressionEntry: { findFirst: async () => null },
+    suppressionCheck: { create: async () => ({}) },
+    followUp: { findFirst: async () => null },
+    auditLog: { create: async () => ({}) },
+  };
+  const prisma = {
+    $transaction: async (operation: (value: typeof transaction) => Promise<unknown>) => operation(transaction),
+  };
+  const repository = new PrismaOutboundEmailRepository(prisma as never);
+  const actor = { tenantId: TENANT_ID, membershipId: ACCOUNT_ID, userId: ACCOUNT_ID };
+  const now = new Date("2026-01-02T18:29:59.000Z");
+  assert.equal((await repository.claim(actor, MESSAGE_ID, now, "send")).kind, "claimed");
+  assert.equal(lockKey, `outbound-daily:${TENANT_ID}:${ACCOUNT_ID}`);
+  assert.deepEqual(countWhere, {
+    tenantId: TENANT_ID,
+    emailAccountId: ACCOUNT_ID,
+    OR: [
+      { status: { in: ["provider_submitted", "delivered"] }, submittedAt: {
+        gte: new Date("2026-01-01T18:30:00.000Z"),
+        lt: new Date("2026-01-02T18:30:00.000Z"),
+      } },
+      { status: { in: ["sending", "submission_unknown"] } },
+    ],
+  });
+  row.status = "approved";
+  count = 10;
+  const result = await repository.claim(actor, MESSAGE_ID, new Date("2026-01-02T18:30:00.000Z"), "send");
+  assert.equal(result.kind, "blocked");
+  assert.equal(blockedReason, "daily_send_limit");
+  const where = countWhere as { OR: Array<{ submittedAt?: { gte: Date } }> };
+  assert.equal(where.OR[0]?.submittedAt?.gte.toISOString(), "2026-01-02T18:30:00.000Z");
 });
 

@@ -85,6 +85,11 @@ class MemoryConversationRepository implements ConversationRepository {
   takeoverActive = false;
   private currentStatus: ConversationStatus = "open";
 
+  async getRecentInbound(tenantId: string) {
+    this.lastTenantId = tenantId;
+    return tenantId === TENANT_A ? this.messageRecords : [];
+  }
+
   async list(tenantId: string, query: ConversationListQuery) {
     this.lastTenantId = tenantId;
     this.lastQuery = query;
@@ -194,6 +199,14 @@ test("conversation details, message history, and alerts are tenant-scoped", asyn
   );
   await assert.rejects(service.messages(TENANT_B, CONVERSATION_ID, 1, 10), HttpError);
   await assert.rejects(service.alerts(TENANT_B, CONVERSATION_ID), HttpError);
+});
+
+test("recent inbound previews are tenant-scoped and limit message body length", async () => {
+  const repository = new MemoryConversationRepository();
+  repository.messageRecords.push(messageRecord({ bodyText: "x".repeat(400) }));
+  const service = new ConversationQueryService(repository);
+  assert.equal((await service.recentInbound(TENANT_A))[0]?.body.length, 280);
+  assert.deepEqual(await service.recentInbound(TENANT_B), []);
 });
 
 test("status updates permit only the approved transition graph and are auditable", async () => {

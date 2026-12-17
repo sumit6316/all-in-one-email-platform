@@ -214,6 +214,7 @@ export type ConversationWriteResult<T> =
   | { kind: "notActive" };
 
 export interface ConversationRepository {
+  getRecentInbound(tenantId: string): Promise<ConversationMessageRecord[]>;
   list(
     tenantId: string,
     query: ConversationListQuery,

@@ -105,7 +105,7 @@ test(
       const activeEmailIndexes = await client.$queryRaw<
         Array<{ indexname: string; indexdef: string }>
       >`
-        SELECT indexname, indexdef
+        SELECT indexname::text AS indexname, indexdef
         FROM pg_indexes
         WHERE schemaname = current_schema()
           AND tablename = 'Lead'
